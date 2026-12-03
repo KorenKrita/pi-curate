@@ -50,8 +50,9 @@ export const MAX_MAINTENANCE_ATTEMPTS = 2;
 
 export function reminderText(outlineText: string): string {
   return [
-    "[pi-curate] A context-window rollover is due. Review the outline below and call new_context({ draftId, keepSections?, sections?, keep?, items? }) in a standalone call (without unrelated prose or tools) when ready.",
-    "You may finish an atomic step first if needed, or submit immediately.",
+    "[pi-curate] Soft context-window reminder (not forced): context usage crossed the soft threshold.",
+    "You do NOT need to roll over immediately—feel free to finish the current batch of tasks or topic first, then call new_context() when you reach a clean stopping point (rollover is only enforced near the hard fallback threshold).",
+    "If you want to roll over right now using this snapshot, call new_context({ draftId, keepSections?, sections?, keep?, items? }) in a standalone call (without unrelated prose or tools).",
     "",
     outlineText,
   ].join("\n");

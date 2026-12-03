@@ -576,7 +576,7 @@ describe("review e4ED permanent regressions", () => {
             for (const m of event.messages) {
               if (m.role === "custom" && m.customType === "pi-curate/reminder") {
                 const txt = typeof m.content === "string" ? m.content : "";
-                if (txt.includes("[pi-curate] A context-window rollover is due")) reminderContents.push(txt);
+                if (txt.includes("[pi-curate] Soft context-window reminder (not forced)")) reminderContents.push(txt);
               }
             }
             return undefined;
@@ -607,7 +607,7 @@ describe("review e4ED permanent regressions", () => {
         .filter((e) => e.type === "custom_message" && e.customType === "pi-curate/reminder");
       expect(reminders.length).toBe(1);
       expect(reminderContents.length).toBeGreaterThanOrEqual(1);
-      expect(reminderContents[0]).toContain("[pi-curate] A context-window rollover is due");
+      expect(reminderContents[0]).toContain("[pi-curate] Soft context-window reminder (not forced)");
       expect(reminderContents[0]).not.toContain("[note-context]");
       expect(seen.length).toBeGreaterThan(0);
     } finally {
