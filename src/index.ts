@@ -1,0 +1,1344 @@
+import type {
+  ContextEditEntryDraft,
+  ExtensionAPI,
+  ExtensionContext,
+  SessionBoundaryDraft,
+  SessionEntry,
+} from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import {
+  CANONICAL_SECTIONS,
+  fitHandoffToBudget,
+  isCurateDetails,
+  readInheritedState,
+  type CuratedItem,
+  type CurateCompactionDetails,
+  type HandoffSection,
+  type RolloverReason,
+} from "./blocks.ts";
+import { loadConfig, readPiCompactionSettings, type CurateConfig } from "./config.ts";
+import {
+  collectContextEdits,
+  computeSameModelCalibration,
+  effectiveContextMessages,
+  estimateRangeMultiScript,
+  estimateTextTokens,
+  hasDroppableContext,
+  projectCut,
+  windowStartIndex,
+} from "./gate.ts";
+import {
+  buildResultToCallMap,
+  CURATE_DETAILS_KIND,
+  currentWindow,
+  HISTORY_TOOL_NAME,
+  indexBranch,
+  listHistory,
+  readHistory,
+  renderList,
+  renderRead,
+  renderSearch,
+  searchHistory,
+} from "./history.ts";
+import { IDLE_TIDY_CUSTOM_TYPE, IdleTidy, idleTidyText, type ScheduleIdle } from "./idle-tidy.ts";
+import {
+  maintenanceRequestText,
+  MAX_MAINTENANCE_ATTEMPTS,
+  reminderText,
+  resolveThresholds,
+  zoneFor,
+  type MaintenanceState,
+  type Thresholds,
+} from "./maintenance.ts";
+import {
+  buildOutlineDraft,
+  computeCoveredFingerprint,
+  latestCompactionEntry,
+  renderOutlinePage,
+  validateAndMaterialize,
+  type DraftOrigin,
+  type OutlineDraft,
+} from "./outline.ts";
+
+export const NEW_CONTEXT_TOOL_NAME = "new_context";
+export const CONTINUE_CUSTOM_TYPE = "pi-curate/continue";
+export const TIDY_CONTINUE_CUSTOM_TYPE = "pi-curate/tidy-continue";
+export const REMINDER_CUSTOM_TYPE = "pi-curate/reminder";
+export const MAINTENANCE_CUSTOM_TYPE = "pi-curate/maintenance";
+
+const PROTOCOL_CUSTOM_TYPES = new Set([
+  REMINDER_CUSTOM_TYPE,
+  MAINTENANCE_CUSTOM_TYPE,
+  IDLE_TIDY_CUSTOM_TYPE,
+  CONTINUE_CUSTOM_TYPE,
+  TIDY_CONTINUE_CUSTOM_TYPE,
+]);
+
+const SCHEDULED_CONTINUE = "[note-context] New context window started. Continue from the curated context above.";
+const FALLBACK_CONTINUE =
+  "[note-context] New context window started after the maintenance checkpoint. Review the fallback context above and continue.";
+const TIDY_CONTINUE =
+  "[note-context] New context window started. Idle context tidy is complete. Do not resume any work. End this run now.";
+
+const REWRITE_ITEM_SCHEMA = Type.Object({
+  id: Type.Optional(Type.String({ description: "Optional stable short item id (e.g. r2-1, diag-1)." })),
+  label: Type.String({ description: "Short one-line title shown in the next window's outline." }),
+  body: Type.String({ description: "Condensed evidence/findings extracted from the cited sources." }),
+  sources: Type.Array(Type.String(), {
+    description: "Required outline IDs (current entries or inherited evidence items) backing this rewrite.",
+  }),
+});
+
+const NEW_CONTEXT_PARAMS = Type.Object({
+  draftId: Type.Optional(
+    Type.String({ description: "Draft ID returned by an outline call; pass with page (to paginate) or curation fields (to submit)." }),
+  ),
+  page: Type.Optional(Type.Number({ description: "1-based outline page to view for an active draftId." })),
+  keepSections: Type.Optional(
+    Type.Array(Type.String(), {
+      description: "Names of inherited Handoff Summary sections to carry forward verbatim (e.g. ['Task', 'Decisions']).",
+    }),
+  ),
+  sections: Type.Optional(
+    Type.Record(Type.String(), Type.String(), {
+      description: `Handoff Summary sections written for the next window (canonical: ${CANONICAL_SECTIONS.join(", ")}; empty string omits a section).`,
+    }),
+  ),
+  keep: Type.Optional(
+    Type.Array(Type.String(), {
+      description: "Outline IDs (inherited evidence items or short current entries) to carry forward verbatim without rewriting.",
+    }),
+  ),
+  items: Type.Optional(
+    Type.Array(REWRITE_ITEM_SCHEMA, {
+      description: "Condensed rewrites of large tool outputs or multi-step explorations, each citing its source outline IDs.",
+    }),
+  ),
+  userRequested: Type.Optional(Type.Boolean({ description: "Set true when the user explicitly asked for a fresh window." })),
+});
+
+const HISTORY_PARAMS = Type.Object({
+  query: Type.Optional(Type.Union([Type.String(), Type.Array(Type.String())], { description: "Literal phrase or OR array of phrases." })),
+  id: Type.Optional(Type.String({ description: "Exact entry ID to read (re-attaches original images if present)." })),
+  list: Type.Optional(Type.Boolean({ description: "List entries on this branch." })),
+  window: Type.Optional(Type.Number({ description: "Filter by 1-based window number (search/list)." })),
+  limit: Type.Optional(Type.Number({ description: "Max hits or items." })),
+  offset: Type.Optional(Type.Number({ description: "Pagination offset (hits for search/list, chars for id read)." })),
+  from: Type.Optional(Type.Union([Type.Literal("oldest"), Type.Literal("newest")])),
+  context: Type.Optional(Type.Number({ description: "Neighboring entries around id (default 1)." })),
+});
+
+const SYSTEM_PROMPT_SECTION = `## Context rollover and history
+
+You have two context tools: \`new_context\` and \`history\`.
+- \`new_context()\` (no draftId): previews an outline of inherited sections/evidence and entries in the current window, returning a \`draftId\` and token limits.
+- \`new_context({ draftId, page })\`: inspects another page of that outline.
+- \`new_context({ draftId, keepSections?, sections?, keep?, items? })\`: submits your two-zone handoff (Zone 1: Handoff Summary sections such as ${CANONICAL_SECTIONS.join("/")}; Zone 2: Curated Evidence via verbatim \`keep\` and condensed \`items\` with \`sources\`) and schedules a clean full-window rollover at the end of this turn. Submit in a standalone tool call without unrelated prose or other tools.
+- \`history({ id } | { query } | { list: true })\`: reads or searches the full branch transcript across all windows. \`history({ id })\` also re-attaches original image attachments when present.
+- When a host reminder, idle tidy, or maintenance request already embeds an outline with a \`draftId\`, submit directly in one step. During idle tidy, end the run without resuming unrelated work.`;
+
+interface ScheduledRollover {
+  draft: OutlineDraft;
+  sections: HandoffSection[];
+  items: CuratedItem[];
+  reason: RolloverReason;
+  curated: boolean;
+  protocolToolCallIds: Set<string>;
+  scheduledAtLeafId: string | null;
+}
+
+interface BoundaryProposal {
+  reason: RolloverReason;
+  afterLeaf: string | null;
+  tidyContinuation: TidyContinuationScope | null;
+}
+
+interface TidyContinuationScope {
+  requestId: string;
+  window: number;
+  seen: boolean;
+}
+
+export interface CreatePiCurateOptions {
+  config?: Partial<CurateConfig>;
+  scheduleIdle?: ScheduleIdle;
+}
+
+function queryCodemodeVars(pi: ExtensionAPI): string | null {
+  const holder: { value?: string | null } = {};
+  pi.events?.emit?.("pi-codemode:query-vars-sync", holder);
+  return typeof holder.value === "string" && holder.value.trim() ? holder.value.trim() : null;
+}
+
+function estimateSystemOverheadTokens(ctx: ExtensionContext, pi: ExtensionAPI): number | null {
+  const getPrompt = (ctx as unknown as { getSystemPrompt?: () => string | undefined }).getSystemPrompt;
+  const sys = typeof getPrompt === "function" ? getPrompt() : undefined;
+  if (!sys) return null;
+  let total = estimateTextTokens(sys);
+  // Include active tool declarations in fixed overhead when available; otherwise return null to avoid inflating calibration (fixes A8).
+  const allTools = typeof pi.getAllTools === "function" ? pi.getAllTools() : null;
+  if (!allTools) return null;
+  const activeNames = typeof pi.getActiveTools === "function" ? new Set(pi.getActiveTools()) : null;
+  const activeTools = activeNames ? allTools.filter((t) => activeNames.has(t.name)) : allTools;
+  try {
+    total += estimateTextTokens(JSON.stringify(activeTools));
+  } catch {
+    return null;
+  }
+  return total;
+}
+
+export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions | Partial<CurateConfig>) {
+  const opts: CreatePiCurateOptions =
+    optionsOrConfig && ("config" in optionsOrConfig || "scheduleIdle" in optionsOrConfig)
+      ? (optionsOrConfig as CreatePiCurateOptions)
+      : { config: optionsOrConfig as Partial<CurateConfig> | undefined };
+
+  return function piCurateExtension(pi: ExtensionAPI) {
+    const config: CurateConfig = { ...loadConfig(), ...opts.config };
+    if (!config.enabled) return;
+
+    const drafts = new Map<string, OutlineDraft>();
+    const protocolCallIds = new Set<string>();
+    const activeOuterCalls = new Map<string, { toolName: string; innerNonCurate: boolean; invokedCurate: boolean }>();
+    const idleTidy = new IdleTidy(config.idleTidyEnabled, config.idleTidyAfterMinutes * 60_000, opts.scheduleIdle);
+
+    let scheduled: ScheduledRollover | null = null;
+    let proposal: BoundaryProposal | null = null;
+    let maintenance: MaintenanceState = { kind: "idle" };
+    let maintenanceExhaustedForWindow: number | null = null;
+    let reminderShownForWindow: number | null = null;
+    let tidyContinuation: TidyContinuationScope | null = null;
+    let runAborted = false;
+    let lastBusy = false;
+    let sawUnpersistedSystemAugment = false;
+
+    /** All protocol toolCallIds including currently-running outer codemode wrappers invoking only new_context (fixes B4). */
+    function effectiveProtocolCallIds(): Set<string> {
+      const ids = new Set(protocolCallIds);
+      for (const [id, outer] of activeOuterCalls) {
+        if (outer.invokedCurate && !outer.innerNonCurate) ids.add(id);
+      }
+      return ids;
+    }
+
+    const sessionIdOf = (ctx: ExtensionContext): string => ctx.sessionManager.getSessionId?.() ?? "session";
+    const branchOf = (ctx: ExtensionContext): readonly SessionEntry[] => ctx.sessionManager.getBranch();
+    const contextOf = (ctx: ExtensionContext): readonly SessionEntry[] => ctx.sessionManager.buildContextEntries();
+
+    function syncBusy(): void {
+      const busy =
+        scheduled !== null ||
+        proposal !== null ||
+        idleTidy.activeRequest !== null ||
+        tidyContinuation !== null ||
+        maintenance.kind === "requested";
+      if (busy === lastBusy) return;
+      lastBusy = busy;
+      pi.events?.emit?.(busy ? "pi-note-context:busy" : "pi-note-context:idle", undefined);
+    }
+
+    function dropDraftsByOrigin(origin: DraftOrigin): void {
+      for (const [id, d] of drafts) {
+        if (d.origin === origin) drafts.delete(id);
+      }
+    }
+
+    function clearWindowTransientState(keepTidyContinuation: TidyContinuationScope | null = null): void {
+      drafts.clear();
+      protocolCallIds.clear();
+      scheduled = null;
+      proposal = null;
+      maintenance = { kind: "idle" };
+      tidyContinuation = keepTidyContinuation;
+      syncBusy();
+    }
+
+    function compactionSettings(ctx: ExtensionContext): { keepRecentTokens: number; reserveTokens: number } {
+      const disk = readPiCompactionSettings();
+      const s = (ctx as unknown as { compactionSettings?: { keepRecentTokens?: number; reserveTokens?: number } }).compactionSettings;
+      return {
+        keepRecentTokens: disk.keepRecentTokens ?? (typeof s?.keepRecentTokens === "number" ? s.keepRecentTokens : 20_000),
+        reserveTokens: disk.reserveTokens ?? (typeof s?.reserveTokens === "number" ? s.reserveTokens : 16_384),
+      };
+    }
+
+    function thresholdsOf(ctx: ExtensionContext): Thresholds {
+      const physical = ctx.model?.contextWindow ?? 0;
+      const { reserveTokens } = compactionSettings(ctx);
+      return resolveThresholds({
+        physicalWindow: physical,
+        reserveTokens,
+        reminderThresholdTokens: config.reminderThresholdTokens,
+        fallbackThresholdTokens: config.fallbackThresholdTokens,
+      });
+    }
+
+    function externalOwner(ctx: ExtensionContext): boolean {
+      const id = ctx.model?.id;
+      return Boolean(id && config.externalCompactionModels.includes(id));
+    }
+
+    function isPureProtocolAssistant(e: SessionEntry, callIds: ReadonlySet<string>): boolean {
+      if (e.type !== "message" || e.message.role !== "assistant") return false;
+      const toolCalls = e.message.content.filter(
+        (p): p is Extract<(typeof e.message.content)[number], { type: "toolCall" }> => p.type === "toolCall",
+      );
+      if (toolCalls.length === 0) return false;
+      const allProtocol = toolCalls.every((tc) => callIds.has(tc.id));
+      const hasText = e.message.content.some((p) => p.type === "text" && p.text.trim().length > 0);
+      return allProtocol && !hasText;
+    }
+
+    /** Collect IDs of protocol-only entries already in context so the outline does not list its own housekeeping turns. */
+    function collectProtocolEntryIds(context: readonly SessionEntry[], callIds: ReadonlySet<string>): Set<string> {
+      const excluded = new Set<string>();
+      const pureAssistantCallIds = new Set<string>();
+      for (const e of context) {
+        if (e.type === "custom_message" && PROTOCOL_CUSTOM_TYPES.has(e.customType)) {
+          excluded.add(e.id);
+          continue;
+        }
+        if (isPureProtocolAssistant(e, callIds)) {
+          excluded.add(e.id);
+          if (e.type === "message" && e.message.role === "assistant") {
+            for (const p of e.message.content) {
+              if (p.type === "toolCall") pureAssistantCallIds.add(p.id);
+            }
+          }
+          continue;
+        }
+        if (e.type === "message" && e.message.role === "toolResult" && pureAssistantCallIds.has(e.message.toolCallId)) {
+          excluded.add(e.id);
+        }
+      }
+      return excluded;
+    }
+
+    /** Find the last effective non-protocol entry in the current window to serve as the outline's inclusive cutoff. */
+    function findSnapshotCutoffId(context: readonly SessionEntry[], excluded: ReadonlySet<string>): string | null {
+      const start = windowStartIndex(context);
+      const edits = collectContextEdits(context);
+      for (let i = context.length - 1; i >= start; i--) {
+        const e = context[i]!;
+        if (excluded.has(e.id)) continue;
+        if (effectiveContextMessages(e, edits).length > 0) return e.id;
+      }
+      return null;
+    }
+
+    /**
+     * Resolve Option 1B dynamic cut at boundary commit time:
+     * - If NO new non-protocol entries arrived after `snapshotCutoffId`: return `firstKeptEntryId = null` (zero tail, zero cleanup edits!).
+     * - If new business entries (user messages, late tool results, or mixed-turn prose/tools) arrived after `snapshotCutoffId`:
+     *   set `firstKeptEntryId` to the earliest new business entry (walking back to its owning assistant if the first new item is a late toolResult
+     *   so no orphan toolResult is ever produced), and emit cleanup edits only for protocol turns inside that retained suffix.
+     */
+    function resolveDynamicCut(
+      branch: readonly SessionEntry[],
+      context: readonly SessionEntry[],
+      snapshotCutoffId: string | null,
+      callIds: ReadonlySet<string>,
+      boundaryDrafts: readonly SessionBoundaryDraft[],
+      scheduledAtLeafId: string | null,
+    ): { firstKeptEntryId: string | null; cleanupEdits: ContextEditEntryDraft[] } {
+      const start = windowStartIndex(context);
+      const cutoffIdx = snapshotCutoffId === null ? start - 1 : context.findIndex((e) => e.id === snapshotCutoffId);
+      const afterStart = cutoffIdx >= start ? cutoffIdx + 1 : start;
+      if (afterStart >= context.length) {
+        return { firstKeptEntryId: null, cleanupEdits: [] };
+      }
+
+      const edits = collectContextEdits(context, boundaryDrafts);
+      const pureProtocolEntryIds = collectProtocolEntryIds(context.slice(afterStart), callIds);
+      const schedIdx = scheduledAtLeafId ? context.findIndex((e) => e.id === scheduledAtLeafId) : -1;
+
+      let firstNewBizIdx = -1;
+      for (let i = afterStart; i < context.length; i++) {
+        const e = context[i]!;
+        if (pureProtocolEntryIds.has(e.id)) continue;
+        // A prose-only assistant closing message emitted right after scheduling rollover (no toolCalls)
+        // is part of ending the curation turn, not new post-cutoff user/tool work.
+        if (
+          schedIdx >= 0 &&
+          i > schedIdx &&
+          e.type === "message" &&
+          e.message.role === "assistant" &&
+          !e.message.content.some((p) => p.type === "toolCall")
+        ) {
+          continue;
+        }
+        if (effectiveContextMessages(e, edits).length === 0) continue;
+        firstNewBizIdx = i;
+        break;
+      }
+
+      if (firstNewBizIdx < 0) {
+        return { firstKeptEntryId: null, cleanupEdits: [] };
+      }
+
+      // If the earliest post-cutoff business entry is a late toolResult whose assistant call lies before cutoff,
+      // pull the cut back to that assistant entry so toolCall/toolResult pairing stays intact.
+      let cutIdx = firstNewBizIdx;
+      const firstBiz = context[cutIdx]!;
+      if (firstBiz.type === "message" && firstBiz.message.role === "toolResult") {
+        const callLookup = buildResultToCallMap(branch, edits);
+        const meta = callLookup.get(firstBiz.id);
+        if (meta) {
+          const callIdx = context.findIndex((e) => e.id === meta.assistantEntryId);
+          if (callIdx >= start && callIdx < cutIdx) cutIdx = callIdx;
+        }
+      }
+
+      const firstKeptEntryId = context[cutIdx]!.id;
+      const cleanupEdits = buildProtocolCleanupEdits(context, cutIdx, callIds, edits);
+      return { firstKeptEntryId, cleanupEdits };
+    }
+
+    function buildProtocolCleanupEdits(
+      context: readonly SessionEntry[],
+      cutIdx: number,
+      callIds: ReadonlySet<string>,
+      existingEdits: ReadonlyMap<string, { content: unknown } | null>,
+    ): ContextEditEntryDraft[] {
+      const tail = context.slice(cutIdx);
+      const out: ContextEditEntryDraft[] = [];
+      // Queue per toolCallId in chronological order so repeated toolCallIds across turns each pair with their own result (fixes B5).
+      const resultsByCallId = new Map<string, Array<{ idx: number; entry: SessionEntry }>>();
+      for (let i = 0; i < tail.length; i++) {
+        const e = tail[i]!;
+        if (e.type === "message" && e.message.role === "toolResult") {
+          const q = resultsByCallId.get(e.message.toolCallId) ?? [];
+          q.push({ idx: i, entry: e });
+          resultsByCallId.set(e.message.toolCallId, q);
+        }
+      }
+      const takeNextResult = (toolCallId: string, afterIdx: number): SessionEntry | undefined => {
+        const q = resultsByCallId.get(toolCallId);
+        if (!q) return undefined;
+        while (q.length > 0 && q[0]!.idx <= afterIdx) q.shift();
+        return q.shift()?.entry;
+      };
+
+      for (let i = 0; i < tail.length; i++) {
+        const e = tail[i]!;
+        if (existingEdits.get(e.id) === null) continue;
+        if (
+          e.type === "custom_message" &&
+          (e.customType === REMINDER_CUSTOM_TYPE ||
+            e.customType === MAINTENANCE_CUSTOM_TYPE ||
+            e.customType === IDLE_TIDY_CUSTOM_TYPE)
+        ) {
+          out.push({ type: "context_edit", targetId: e.id, replacement: null });
+          continue;
+        }
+        if (callIds.size === 0 || e.type !== "message" || e.message.role !== "assistant") continue;
+        const toolCalls = e.message.content.filter(
+          (p): p is Extract<(typeof e.message.content)[number], { type: "toolCall" }> => p.type === "toolCall",
+        );
+        if (toolCalls.length === 0) continue;
+        const matched = toolCalls.filter((tc) => callIds.has(tc.id));
+        if (matched.length === 0) continue;
+
+        const allProtocol = matched.length === toolCalls.length;
+        const hasText = e.message.content.some((p) => p.type === "text" && p.text.trim().length > 0);
+
+        if (allProtocol && !hasText) {
+          out.push({ type: "context_edit", targetId: e.id, replacement: null });
+          for (const tc of toolCalls) {
+            const tr = takeNextResult(tc.id, i);
+            if (tr && existingEdits.get(tr.id) !== null) {
+              out.push({ type: "context_edit", targetId: tr.id, replacement: null });
+            }
+          }
+        } else {
+          // Mixed turn (Option 11A): leave signed assistant message intact; shrink only the protocol toolResult.
+          for (const tc of matched) {
+            const tr = takeNextResult(tc.id, i);
+            if (tr && existingEdits.get(tr.id) !== null) {
+              out.push({
+                type: "context_edit",
+                targetId: tr.id,
+                replacement: { content: "[pi-curate] (curation outline/receipt consumed by rollover)" },
+              });
+            }
+          }
+        }
+      }
+      return out;
+    }
+
+    function isDraftStillValid(
+      draft: OutlineDraft,
+      ctx: ExtensionContext,
+      boundaryDrafts: readonly SessionBoundaryDraft[] = [],
+    ): string | null {
+      if (draft.consumed) return `draft ${draft.draftId} was already consumed`;
+      if (draft.sessionId !== sessionIdOf(ctx)) return `draft ${draft.draftId} belongs to a different session`;
+      const context = contextOf(ctx);
+      const lastComp = latestCompactionEntry(context);
+      if ((lastComp?.id ?? null) !== draft.lastCompactionId) {
+        return `draft ${draft.draftId} expired after another compaction`;
+      }
+      if (draft.snapshotCutoffId !== null && !context.some((e) => e.id === draft.snapshotCutoffId)) {
+        return `draft ${draft.draftId} expired after branch change (snapshot cutoff no longer on active branch)`;
+      }
+      const fp = computeCoveredFingerprint(context, draft.snapshotCutoffId, boundaryDrafts);
+      if (fp !== draft.coveredFingerprint) {
+        return `draft ${draft.draftId} expired because the covered range changed (e.g. context_edit or branch switch)`;
+      }
+      return null;
+    }
+
+    /** Compute net reclaimable tokens (droppable window content minus conservative expected handoff size). */
+    function estimateNetReclaim(
+      context: readonly SessionEntry[],
+      cutoffId: string | null,
+      calibrationFactor: number,
+    ): { droppableTokens: number; netReclaimTokens: number } {
+      const start = windowStartIndex(context);
+      const end = cutoffId === null ? start : context.findIndex((e) => e.id === cutoffId) + 1;
+      if (end <= start) return { droppableTokens: 0, netReclaimTokens: 0 };
+      const droppableTokens = estimateRangeMultiScript(context, start, end, calibrationFactor);
+      const lastComp = latestCompactionEntry(context);
+      const inheritedEstimate = lastComp ? estimateTextTokens(lastComp.summary) : 0;
+      // Conservative expected handoff cost: existing inherited summary or at least 1,000t baseline (capped at maxHandoffTokens)
+      const expectedHandoff = Math.min(config.maxHandoffTokens, Math.max(inheritedEstimate, Math.min(2_000, Math.floor(droppableTokens * 0.15))));
+      return { droppableTokens, netReclaimTokens: Math.max(0, droppableTokens - expectedHandoff) };
+    }
+
+    function createLockedDraft(
+      ctx: ExtensionContext,
+      origin: DraftOrigin,
+      reason: RolloverReason,
+      minNetReclaim: number,
+    ): { ok: true; draft: OutlineDraft } | { ok: false; message: string } {
+      const branch = branchOf(ctx);
+      const context = contextOf(ctx);
+      const excluded = collectProtocolEntryIds(context, effectiveProtocolCallIds());
+      const cutoffId = findSnapshotCutoffId(context, excluded);
+      const inherited = readInheritedState(latestCompactionEntry(context));
+
+      if (cutoffId === null && inherited.sections.length === 0 && inherited.items.length === 0) {
+        return { ok: false, message: "nothing in this window to curate or roll over." };
+      }
+
+      const cal = computeSameModelCalibration({
+        context,
+        activeProvider: ctx.model?.provider,
+        activeModelId: ctx.model?.id,
+        systemOverheadTokens: estimateSystemOverheadTokens(ctx, pi),
+        hasUnpersistedSystemAugment: sawUnpersistedSystemAugment,
+      });
+
+      const { netReclaimTokens } = estimateNetReclaim(context, cutoffId, cal.factor);
+      if (minNetReclaim > 0 && netReclaimTokens < minNetReclaim) {
+        return {
+          ok: false,
+          message: `too little net reclaimable context (~${netReclaimTokens} tokens < ${minNetReclaim} threshold).`,
+        };
+      }
+
+      const draft = buildOutlineDraft({
+        origin,
+        sessionId: sessionIdOf(ctx),
+        window: currentWindow(branch),
+        branch,
+        context,
+        snapshotCutoffId: cutoffId,
+        config,
+        reason,
+        calibrationFactor: cal.factor,
+        calibrated: cal.calibrated,
+        excludedEntryIds: excluded,
+      });
+
+      if (drafts.size >= 4) {
+        const oldest = drafts.keys().next().value;
+        if (oldest) drafts.delete(oldest);
+      }
+      drafts.set(draft.draftId, draft);
+      return { ok: true, draft };
+    }
+
+    function buildBoundaryDrafts(
+      ctx: ExtensionContext,
+      target: {
+        window: number;
+        firstKeptEntryId: string | null;
+        cleanupEdits: ContextEditEntryDraft[];
+        reason: RolloverReason;
+        curated: boolean;
+        sections: HandoffSection[];
+        items: CuratedItem[];
+      },
+      continueText: string,
+    ): SessionBoundaryDraft[] {
+      const nextWindow = target.window + 1;
+      const varsLine = queryCodemodeVars(pi);
+      const fitted = fitHandoffToBudget(
+        {
+          window: nextWindow,
+          previousWindow: target.window,
+          reason: target.reason,
+          curated: target.curated,
+          sections: target.sections,
+          items: target.items,
+          codemodeVarsLine: varsLine,
+        },
+        config.maxHandoffTokens,
+      );
+
+      const details: CurateCompactionDetails = {
+        kind: CURATE_DETAILS_KIND,
+        version: 1,
+        window: nextWindow,
+        reason: target.reason,
+        curated: target.curated,
+        sections: fitted.sections,
+        items: fitted.items,
+      };
+
+      const isTidy = continueText === TIDY_CONTINUE;
+      const nextTidyScope: TidyContinuationScope | null =
+        isTidy && idleTidy.activeRequest !== null
+          ? { requestId: idleTidy.activeRequest, window: nextWindow, seen: false }
+          : null;
+
+      proposal = {
+        reason: target.reason,
+        afterLeaf: ctx.sessionManager.getLeafId(),
+        tidyContinuation: nextTidyScope,
+      };
+      if (nextTidyScope) tidyContinuation = nextTidyScope;
+
+      return [
+        {
+          type: "compaction",
+          summary: fitted.summary,
+          firstKeptEntryId: target.firstKeptEntryId,
+          details,
+        },
+        ...target.cleanupEdits,
+        {
+          type: "custom_message",
+          customType: isTidy ? TIDY_CONTINUE_CUSTOM_TYPE : CONTINUE_CUSTOM_TYPE,
+          content: continueText,
+          display: true,
+          details: nextTidyScope ? { requestId: nextTidyScope.requestId, window: nextWindow } : { window: nextWindow },
+        },
+      ];
+    }
+
+    function reconcileProposal(ctx: ExtensionContext): void {
+      if (!proposal) return;
+      const p = proposal;
+      proposal = null;
+      const branch = branchOf(ctx);
+      const from = p.afterLeaf === null ? -1 : branch.findIndex((e) => e.id === p.afterLeaf);
+      const committed =
+        (p.afterLeaf === null || from >= 0) &&
+        branch.slice(from + 1).some((e) => e.type === "compaction" && isCurateDetails(e.details));
+      if (committed) {
+        const keepTidy =
+          tidyContinuation !== null &&
+          tidyContinuation === p.tidyContinuation &&
+          tidyContinuation.window === currentWindow(branch)
+            ? tidyContinuation
+            : null;
+        clearWindowTransientState(keepTidy);
+        return;
+      }
+      if (tidyContinuation === p.tidyContinuation) tidyContinuation = null;
+      if (p.reason === "fallback") {
+        maintenance = { kind: "idle" };
+        maintenanceExhaustedForWindow = currentWindow(branch);
+      }
+      syncBusy();
+    }
+
+    /** Extreme fallback after 2 missed hard-limit maintenance turns: keep recent tail + inherited handoff (strictly <= 32K). */
+    function buildMechanicalFallbackBoundary(
+      ctx: ExtensionContext,
+      continueText: string,
+      boundaryDrafts: readonly SessionBoundaryDraft[],
+    ): SessionBoundaryDraft[] | null {
+      const branch = branchOf(ctx);
+      const context = contextOf(ctx);
+      const { keepRecentTokens } = compactionSettings(ctx);
+      const cut = projectCut(context, keepRecentTokens);
+      if (!cut.firstKeptEntryId || cut.firstKeptIndex <= cut.start || !hasDroppableContext(context, cut.start, cut.firstKeptIndex)) {
+        return null;
+      }
+      const inherited = readInheritedState(latestCompactionEntry(context));
+      const edits = collectContextEdits(context, boundaryDrafts);
+      const cleanupEdits = buildProtocolCleanupEdits(context, cut.firstKeptIndex, protocolCallIds, edits);
+      return buildBoundaryDrafts(
+        ctx,
+        {
+          window: currentWindow(branch),
+          firstKeptEntryId: cut.firstKeptEntryId,
+          cleanupEdits,
+          reason: "fallback",
+          curated: false,
+          sections: inherited.sections,
+          items: inherited.items,
+        },
+        continueText,
+      );
+    }
+
+    // Track outer codemode calls wrapping new_context
+    pi.on("tool_execution_start", (event) => {
+      const parent = (event as { parentToolCallId?: string }).parentToolCallId;
+      if (!parent) {
+        activeOuterCalls.set(event.toolCallId, {
+          toolName: event.toolName,
+          innerNonCurate: false,
+          invokedCurate: event.toolName === NEW_CONTEXT_TOOL_NAME,
+        });
+      } else {
+        const outer = activeOuterCalls.get(parent);
+        if (outer) {
+          if (event.toolName === NEW_CONTEXT_TOOL_NAME) outer.invokedCurate = true;
+          else outer.innerNonCurate = true;
+        }
+      }
+    });
+
+    pi.on("tool_execution_end", (event) => {
+      const parent = (event as { parentToolCallId?: string }).parentToolCallId;
+      if (!parent) {
+        const outer = activeOuterCalls.get(event.toolCallId);
+        activeOuterCalls.delete(event.toolCallId);
+        if (outer?.invokedCurate && !outer.innerNonCurate) {
+          protocolCallIds.add(event.toolCallId);
+        }
+      }
+    });
+
+    // ------------------------------------------------------------- new_context
+    pi.registerTool({
+      name: NEW_CONTEXT_TOOL_NAME,
+      label: "New Context",
+      description:
+        "Curate and start a fresh context window. Call with no draftId to inspect the outline; pass draftId + page to paginate; pass draftId + keepSections/sections/keep/items in a standalone call to submit your two-zone handoff and schedule rollover.",
+      parameters: NEW_CONTEXT_PARAMS,
+      async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+        protocolCallIds.add(toolCallId);
+        const fail = (msg: string) => {
+          if (maintenance.kind === "requested") maintenance.lastError = msg;
+          return {
+            content: [{ type: "text" as const, text: `new_context refused: ${msg}` }],
+            details: { status: "refused" as const, reason: msg },
+            isError: false,
+          };
+        };
+
+        if (scheduled) return fail("rollover already scheduled for the end of this turn.");
+
+        const hasSubmission =
+          params.keepSections !== undefined ||
+          params.sections !== undefined ||
+          params.keep !== undefined ||
+          params.items !== undefined;
+
+        // Mode A: Paginate an existing draft
+        if (params.draftId && !hasSubmission && params.page !== undefined) {
+          const draft = drafts.get(params.draftId);
+          if (!draft) return fail(`unknown draftId "${params.draftId}". Call new_context() to generate a fresh outline.`);
+          const err = isDraftStillValid(draft, ctx);
+          if (err) {
+            drafts.delete(params.draftId);
+            return fail(`${err}. Call new_context() to generate a fresh outline.`);
+          }
+          return {
+            content: [{ type: "text" as const, text: renderOutlinePage(draft, params.page, config) }],
+            details: { status: "outline" as const, draftId: draft.draftId, page: params.page, totalPages: draft.pages.length },
+          };
+        }
+
+        // Mode B: Submit two-zone curation for a locked draftId
+        if (hasSubmission) {
+          if (!params.draftId) {
+            return fail("missing draftId. Call new_context() first to inspect the outline and obtain a draftId.");
+          }
+          const draft = drafts.get(params.draftId);
+          if (!draft) {
+            return fail(`unknown or expired draftId "${params.draftId}". Call new_context() to obtain a fresh outline.`);
+          }
+          const validityErr = isDraftStillValid(draft, ctx);
+          if (validityErr) {
+            drafts.delete(params.draftId);
+            return fail(`${validityErr}. Call new_context() to obtain a fresh outline.`);
+          }
+          const varsLine = queryCodemodeVars(pi);
+          const validated = validateAndMaterialize({
+            draft,
+            submission: {
+              draftId: params.draftId,
+              keepSections: params.keepSections,
+              sections: params.sections,
+              keep: params.keep,
+              items: params.items,
+            },
+            config,
+            codemodeVarsLine: varsLine,
+          });
+          if (!validated.ok) {
+            return fail(validated.errors.join("\n"));
+          }
+
+          draft.consumed = true;
+          const isFallback = maintenance.kind === "requested";
+          scheduled = {
+            draft,
+            sections: validated.sections,
+            items: validated.items,
+            reason: isFallback ? "fallback" : params.userRequested ? "user" : draft.reason,
+            curated: true,
+            protocolToolCallIds: effectiveProtocolCallIds(),
+            scheduledAtLeafId: ctx.sessionManager.getLeafId(),
+          };
+          syncBusy();
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: `rollover scheduled: window #${draft.window} → #${draft.window + 1} (${validated.sections.length} section(s), ${validated.items.length} evidence item(s), ~${validated.totalTokens} tokens). End the turn now without further tool calls.`,
+              },
+            ],
+            details: {
+              status: "scheduled" as const,
+              draftId: draft.draftId,
+              fromWindow: draft.window,
+              toWindow: draft.window + 1,
+              sections: validated.sections.length,
+              items: validated.items.length,
+              totalTokens: validated.totalTokens,
+            },
+          };
+        }
+
+        // Mode C: Preview outline (does NOT set busy)
+        const origin: DraftOrigin = params.userRequested ? "user" : "model";
+        const created = createLockedDraft(
+          ctx,
+          origin,
+          params.userRequested ? "user" : "model",
+          params.userRequested ? 0 : config.minReclaimTokens,
+        );
+        if (!created.ok) return fail(created.message);
+
+        return {
+          content: [{ type: "text" as const, text: renderOutlinePage(created.draft, 1, config) }],
+          details: {
+            status: "outline" as const,
+            draftId: created.draft.draftId,
+            page: 1,
+            totalPages: created.draft.pages.length,
+            sectionCount: created.draft.inheritedSections.length,
+            itemCount: created.draft.items.length,
+          },
+        };
+      },
+    });
+
+    // ---------------------------------------------------------------- history
+    pi.registerTool({
+      name: HISTORY_TOOL_NAME,
+      label: "History",
+      description:
+        "Search, list, or read earlier entries on the current session branch (including previous windows). Pass exactly one of query, id, or list: true. Reading by id re-attaches original images when present.",
+      parameters: HISTORY_PARAMS,
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        const modes = [params.query !== undefined, params.id !== undefined, params.list === true].filter(Boolean).length;
+        if (modes !== 1) {
+          return {
+            content: [{ type: "text" as const, text: "history: pass exactly one of query, id, or list: true." }],
+            details: {},
+            isError: true,
+          };
+        }
+        const items = indexBranch(branchOf(ctx));
+        if (params.list) {
+          const r = listHistory(items, { window: params.window, limit: params.limit, offset: params.offset, from: params.from });
+          return { content: [{ type: "text" as const, text: renderList(r, params.window) }], details: { total: r.total } };
+        }
+        if (params.id !== undefined) {
+          const r = readHistory(items, params.id, params.context ?? 1);
+          if (!r) {
+            return {
+              content: [{ type: "text" as const, text: `history: entry "${params.id}" not found on this branch.` }],
+              details: {},
+              isError: false,
+            };
+          }
+          const offset = params.offset ?? 0;
+          const text = renderRead(r, { offset, maxChars: config.historyReadMaxChars });
+          const content: Array<
+            { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
+          > = [{ type: "text", text }];
+          if (offset === 0 && r.target.images && r.target.images.length > 0) {
+            for (const img of r.target.images) {
+              content.push({ type: "image", data: img.data, mimeType: img.mimeType });
+            }
+          }
+          return {
+            content,
+            details: { id: params.id, imageCount: offset === 0 ? (r.target.images?.length ?? 0) : 0 },
+          };
+        }
+        const r = searchHistory(items, {
+          query: params.query!,
+          window: params.window,
+          limit: params.limit,
+          offset: params.offset,
+          from: params.from,
+        });
+        return {
+          content: [{ type: "text" as const, text: renderSearch(r, { query: params.query!, window: params.window, offset: params.offset, from: params.from }) }],
+          details: { hits: r.hits.length },
+        };
+      },
+    });
+
+    // --------------------------------------------------------------- /context
+    pi.registerCommand("context", {
+      description: "Show current pi-curate window, pressure thresholds, and inherited handoff summary/evidence",
+      handler: async (_args, ctx) => {
+        const branch = branchOf(ctx);
+        const context = contextOf(ctx);
+        const win = currentWindow(branch);
+        const inherited = readInheritedState(latestCompactionEntry(context));
+        const usage = ctx.getContextUsage();
+        const t = thresholdsOf(ctx);
+        const lines: string[] = [
+          `pi-curate · window #${win} · usage=${usage?.tokens ?? "?"} tokens · reminder@${t.reminderTokens} · fallback@${t.fallbackTokens} · activeDrafts=${drafts.size}`,
+        ];
+        if (inherited.sections.length > 0) {
+          lines.push(`Handoff Summary sections (${inherited.sections.length}):`);
+          for (const s of inherited.sections) lines.push(`- [${s.name}] (w#${s.window}, ~${s.tokens}t)`);
+        }
+        if (inherited.items.length > 0) {
+          lines.push(`Curated Evidence items (${inherited.items.length}):`);
+          for (const it of inherited.items) {
+            lines.push(`- [${it.id}] (${it.kind}, w#${it.window}, ~${it.tokens}t, ${it.sources.length} src) ${it.label}`);
+          }
+        }
+        if (inherited.sections.length === 0 && inherited.items.length === 0) {
+          lines.push("Inherited handoff: (none)");
+        }
+        if (ctx.hasUI) ctx.ui.notify(lines.join("\n"), "info");
+      },
+    });
+
+    // -------------------------------------------------------- lifecycle hooks
+    pi.on("input", async (event) => {
+      const genuine = event.source === "interactive" || event.source === "rpc";
+      idleTidy.input(genuine);
+      if (genuine) {
+        tidyContinuation = null;
+        // Always expire any idle_tidy drafts on genuine user input (fixes B12 even if idleTidy already settled without submitting)
+        dropDraftsByOrigin("idle_tidy");
+      }
+      syncBusy();
+      return undefined;
+    });
+
+    pi.on("user_bash", async () => {
+      idleTidy.cancel();
+      syncBusy();
+    });
+
+    pi.on("agent_start", async () => {
+      idleTidy.agentStarted();
+      runAborted = false;
+      syncBusy();
+    });
+
+    pi.on("turn_start", async (_event, ctx) => {
+      reconcileProposal(ctx);
+    });
+
+    function idleTidyEligible(ctx: ExtensionContext): boolean {
+      const usage = ctx.getContextUsage();
+      if (config.idleTidyMinContextTokens > 0) {
+        if (usage?.tokens == null || usage.tokens < config.idleTidyMinContextTokens) return false;
+      }
+      const context = contextOf(ctx);
+      const excluded = collectProtocolEntryIds(context, effectiveProtocolCallIds());
+      const cutoffId = findSnapshotCutoffId(context, excluded);
+      if (cutoffId === null) return false;
+      const cal = computeSameModelCalibration({
+        context,
+        activeProvider: ctx.model?.provider,
+        activeModelId: ctx.model?.id,
+        systemOverheadTokens: estimateSystemOverheadTokens(ctx, pi),
+        hasUnpersistedSystemAugment: sawUnpersistedSystemAugment,
+      });
+      const { netReclaimTokens } = estimateNetReclaim(context, cutoffId, cal.factor);
+      return netReclaimTokens >= config.idleTidyMinReclaimTokens;
+    }
+
+    pi.on("agent_end", async (_event, ctx) => {
+      if (ctx.signal?.aborted) runAborted = true;
+      idleTidy.agentEnded(
+        ctx.mode === "tui" || ctx.mode === "rpc",
+        () =>
+          ctx.isIdle() &&
+          !ctx.hasPendingMessages() &&
+          !runAborted &&
+          ctx.model !== undefined &&
+          !externalOwner(ctx) &&
+          !scheduled &&
+          !proposal &&
+          maintenance.kind === "idle" &&
+          idleTidyEligible(ctx),
+        (requestId) => {
+          const created = createLockedDraft(ctx, "idle_tidy", "host", 0);
+          if (!created.ok) {
+            idleTidy.abortPending(requestId);
+            syncBusy();
+            return;
+          }
+          syncBusy();
+          const outline = renderOutlinePage(created.draft, 1, config);
+          pi.sendMessage(
+            {
+              customType: IDLE_TIDY_CUSTOM_TYPE,
+              content: idleTidyText(outline),
+              display: true,
+              details: { requestId, window: created.draft.window, draftId: created.draft.draftId },
+            },
+            { triggerTurn: true, deliverAs: "followUp" },
+          );
+        },
+      );
+    });
+
+    pi.on("turn_end", async (event, ctx) => {
+      if (ctx.signal?.aborted) runAborted = true;
+
+      // 1. Model submitted during forced maintenance: commit inside turn_end without aborting
+      if (scheduled?.reason === "fallback") {
+        const pending = scheduled;
+        scheduled = null;
+        for (const id of protocolCallIds) pending.protocolToolCallIds.add(id);
+
+        if (runAborted || event.outcome !== "completed" || event.entries.some((e) => e.type === "compaction")) {
+          maintenance = { kind: "idle" };
+          syncBusy();
+          return undefined;
+        }
+        // Check fingerprint INCLUDING any context_edit drafts proposed earlier in this boundary batch (fixes A3/B3)
+        const validityErr = isDraftStillValid(pending.draft, ctx, event.entries);
+        if (validityErr && !validityErr.includes("already consumed")) {
+          maintenance = { kind: "idle" };
+          syncBusy();
+          return undefined;
+        }
+        // Verify consumed draft's covered range matches boundary edits explicitly
+        const context = contextOf(ctx);
+        const lastComp = latestCompactionEntry(context);
+        const cutStillOnBranch =
+          pending.draft.snapshotCutoffId === null || context.some((e) => e.id === pending.draft.snapshotCutoffId);
+        const fpMatches =
+          (lastComp?.id ?? null) === pending.draft.lastCompactionId &&
+          cutStillOnBranch &&
+          computeCoveredFingerprint(context, pending.draft.snapshotCutoffId, event.entries) === pending.draft.coveredFingerprint;
+
+        if (fpMatches) {
+          const { firstKeptEntryId, cleanupEdits } = resolveDynamicCut(
+            branchOf(ctx),
+            context,
+            pending.draft.snapshotCutoffId,
+            pending.protocolToolCallIds,
+            event.entries,
+            pending.scheduledAtLeafId,
+          );
+          const continueText = idleTidy.activeRequest !== null ? TIDY_CONTINUE : FALLBACK_CONTINUE;
+          const entries = buildBoundaryDrafts(
+            ctx,
+            {
+              window: pending.draft.window,
+              firstKeptEntryId,
+              cleanupEdits,
+              reason: "fallback",
+              curated: true,
+              sections: pending.sections,
+              items: pending.items,
+            },
+            continueText,
+          );
+          const bizBefore: SessionBoundaryDraft[] = [];
+          const otherBefore: SessionBoundaryDraft[] = [];
+          for (const d of event.entries) {
+            if (d.type === "custom_message" && !PROTOCOL_CUSTOM_TYPES.has(d.customType)) bizBefore.push(d);
+            else otherBefore.push(d);
+          }
+          const [compDraft, ...restDrafts] = entries;
+          return { entries: [...otherBefore, compDraft!, ...bizBefore, ...restDrafts], continue: true };
+        }
+        maintenance = { kind: "idle" };
+        syncBusy();
+        return undefined;
+      }
+
+      if (runAborted || scheduled || proposal || externalOwner(ctx)) return undefined;
+      if (event.message.role !== "assistant") return undefined;
+
+      const branch = branchOf(ctx);
+      const win = currentWindow(branch);
+
+      // 2. Ongoing forced maintenance checkpoint: model did not successfully submit on previous attempt
+      if (maintenance.kind === "requested") {
+        if (maintenance.attempt < MAX_MAINTENANCE_ATTEMPTS) {
+          const nextAttempt = maintenance.attempt + 1;
+          const priorError = maintenance.lastError;
+          const created = createLockedDraft(ctx, "maintenance", "fallback", 0);
+          if (created.ok) {
+            maintenance = { kind: "requested", attempt: nextAttempt, window: win, draftId: created.draft.draftId };
+            syncBusy();
+            pi.sendMessage(
+              {
+                customType: MAINTENANCE_CUSTOM_TYPE,
+                content: maintenanceRequestText(nextAttempt, renderOutlinePage(created.draft, 1, config), priorError),
+                display: true,
+                details: { attempt: nextAttempt, window: win, draftId: created.draft.draftId },
+              },
+              { deliverAs: "steer" },
+            );
+            return undefined;
+          }
+        }
+        // Exhausted 2 maintenance attempts -> honest mechanical fallback
+        maintenance = { kind: "idle" };
+        maintenanceExhaustedForWindow = win;
+        if (!event.entries.some((e) => e.type === "compaction")) {
+          const continueText = idleTidy.activeRequest !== null ? TIDY_CONTINUE : FALLBACK_CONTINUE;
+          const fallbackEntries = buildMechanicalFallbackBoundary(ctx, continueText, event.entries);
+          if (fallbackEntries) {
+            return { entries: [...event.entries, ...fallbackEntries], continue: true };
+          }
+        }
+        syncBusy();
+        return undefined;
+      }
+
+      // 3. Pressure watch
+      const usage = ctx.getContextUsage();
+      const zone = zoneFor(usage?.tokens ?? null, thresholdsOf(ctx));
+      if (zone === "normal") return undefined;
+
+      if (zone === "fallback") {
+        if (maintenanceExhaustedForWindow === win) return undefined;
+        const created = createLockedDraft(ctx, "maintenance", "fallback", 0);
+        if (!created.ok) return undefined;
+        maintenance = { kind: "requested", attempt: 1, window: win, draftId: created.draft.draftId };
+        syncBusy();
+        pi.sendMessage(
+          {
+            customType: MAINTENANCE_CUSTOM_TYPE,
+            content: maintenanceRequestText(1, renderOutlinePage(created.draft, 1, config)),
+            display: true,
+            details: { attempt: 1, window: win, draftId: created.draft.draftId },
+          },
+          { deliverAs: "steer" },
+        );
+        return undefined;
+      }
+
+      // Soft reminder zone
+      if (idleTidy.activeRequest !== null || reminderShownForWindow === win) return undefined;
+      const created = createLockedDraft(ctx, "reminder", "host", 0);
+      if (!created.ok) return undefined;
+      reminderShownForWindow = win;
+      pi.sendMessage(
+        {
+          customType: REMINDER_CUSTOM_TYPE,
+          content: reminderText(renderOutlinePage(created.draft, 1, config)),
+          display: true,
+          details: { window: win, draftId: created.draft.draftId },
+        },
+        { deliverAs: "steer" },
+      );
+      return undefined;
+    });
+
+    // Scheduled model/user/host rollover at agent_before_settle
+    pi.on("agent_before_settle", async (event, ctx) => {
+      reconcileProposal(ctx);
+      if (!scheduled) return undefined;
+      const pending = scheduled;
+      scheduled = null;
+
+      for (const id of protocolCallIds) pending.protocolToolCallIds.add(id);
+
+      if ((runAborted || event.outcome === "aborted") && pending.reason !== "user") {
+        syncBusy();
+        return undefined;
+      }
+      if (externalOwner(ctx) || event.entries.some((e) => e.type === "compaction")) {
+        syncBusy();
+        return undefined;
+      }
+
+      const context = contextOf(ctx);
+      const lastComp = latestCompactionEntry(context);
+      const cutStillOnBranch =
+        pending.draft.snapshotCutoffId === null || context.some((e) => e.id === pending.draft.snapshotCutoffId);
+      const fpStillValid =
+        (lastComp?.id ?? null) === pending.draft.lastCompactionId &&
+        cutStillOnBranch &&
+        computeCoveredFingerprint(context, pending.draft.snapshotCutoffId, event.entries) === pending.draft.coveredFingerprint;
+
+      if (!fpStillValid) {
+        syncBusy();
+        return undefined;
+      }
+
+      const { firstKeptEntryId, cleanupEdits } = resolveDynamicCut(
+        branchOf(ctx),
+        context,
+        pending.draft.snapshotCutoffId,
+        pending.protocolToolCallIds,
+        event.entries,
+        pending.scheduledAtLeafId,
+      );
+
+      const continueText = idleTidy.activeRequest !== null ? TIDY_CONTINUE : SCHEDULED_CONTINUE;
+      const entries = buildBoundaryDrafts(
+        ctx,
+        {
+          window: pending.draft.window,
+          firstKeptEntryId,
+          cleanupEdits,
+          reason: pending.reason,
+          curated: pending.curated,
+          sections: pending.sections,
+          items: pending.items,
+        },
+        continueText,
+      );
+      const bizBefore: SessionBoundaryDraft[] = [];
+      const otherBefore: SessionBoundaryDraft[] = [];
+      for (const d of event.entries) {
+        if (d.type === "custom_message" && !PROTOCOL_CUSTOM_TYPES.has(d.customType)) bizBefore.push(d);
+        else otherBefore.push(d);
+      }
+      const [compDraft, ...restDrafts] = entries;
+      return { entries: [...otherBefore, compDraft!, ...bizBefore, ...restDrafts], continue: true };
+    });
+
+    pi.on("agent_settled", async (event, ctx) => {
+      const wasIdleTidy = idleTidy.activeRequest !== null;
+      idleTidy.settled();
+      reconcileProposal(ctx);
+      // If an idle tidy run ended without rolling over, immediately expire its draft(s) (fixes B12)
+      if (wasIdleTidy && !scheduled && !proposal) {
+        dropDraftsByOrigin("idle_tidy");
+      }
+      // On abort, Pi skips agent_before_settle: unconditionally clear pending schedule & maintenance so busy converges to idle (fixes B9 & A12)
+      if (event.aborted || runAborted) {
+        scheduled = null;
+        if (maintenance.kind === "requested") maintenance = { kind: "idle" };
+        runAborted = false;
+      }
+      if (tidyContinuation?.seen) tidyContinuation = null;
+      syncBusy();
+    });
+
+    // Never silently hijack user /compact (especially with customInstructions) or other extensions' compactions.
+    pi.on("session_compact", () => {
+      clearWindowTransientState();
+    });
+    pi.on("session_tree", () => {
+      clearWindowTransientState();
+    });
+    pi.on("session_start", () => {
+      idleTidy.reset();
+      reminderShownForWindow = null;
+      maintenanceExhaustedForWindow = null;
+      sawUnpersistedSystemAugment = false;
+      clearWindowTransientState();
+    });
+
+    // Detect request-local system prompt augmentation (context_with_system) so calibration safely falls back to 1.0 (fixes B7).
+    pi.on("context_with_system" as any, (event: any, ctx: ExtensionContext) => {
+      const persisted = estimateSystemOverheadTokens(ctx, pi);
+      const liveSys = typeof event?.systemPrompt === "string" ? estimateTextTokens(event.systemPrompt) : null;
+      const getPrompt = (ctx as unknown as { getSystemPrompt?: () => string | undefined }).getSystemPrompt;
+      const baseSys = typeof getPrompt === "function" ? getPrompt() : undefined;
+      if (liveSys !== null && baseSys !== undefined && Math.abs(liveSys - estimateTextTokens(baseSys)) > 20) {
+        sawUnpersistedSystemAugment = true;
+      } else if (persisted === null) {
+        sawUnpersistedSystemAugment = true;
+      }
+      return undefined;
+    });
+
+    // Expire stale housekeeping messages in model context without altering array membership or identities.
+    pi.on("context", async (event, ctx) => {
+      const branch = branchOf(ctx);
+      const win = currentWindow(branch);
+      const liveSysMsg = event.messages.find((m) => (m as { role?: string }).role === "system") as
+        | { content?: unknown; sections?: Record<string, string> }
+        | undefined;
+      if (liveSysMsg) {
+        let persistedSys: { message: { content?: unknown; sections?: Record<string, string> } } | undefined;
+        for (let i = branch.length - 1; i >= 0; i--) {
+          const e = branch[i]!;
+          if (e.type === "message" && e.message.role === "system") {
+            persistedSys = e as unknown as { message: { content?: unknown; sections?: Record<string, string> } };
+            break;
+          }
+        }
+        if (persistedSys) {
+          const liveLen = JSON.stringify(liveSysMsg.content ?? "").length + JSON.stringify(liveSysMsg.sections ?? {}).length;
+          const storedLen =
+            JSON.stringify(persistedSys.message.content ?? "").length +
+            JSON.stringify(persistedSys.message.sections ?? {}).length;
+          if (Math.abs(liveLen - storedLen) > 64) sawUnpersistedSystemAugment = true;
+        }
+      }
+      const activeAttempt = maintenance.kind === "requested" ? maintenance.attempt : null;
+      for (const m of event.messages) {
+        if (m.role !== "custom") continue;
+        if (m.customType === IDLE_TIDY_CUSTOM_TYPE) {
+          const scope = m.details as { requestId?: string; window?: number } | undefined;
+          if (idleTidy.activeRequest !== null && scope?.requestId === idleTidy.activeRequest && scope.window === win) continue;
+          m.content = "[note-context] (earlier idle context tidy — expired; no action required)";
+        } else if (m.customType === TIDY_CONTINUE_CUSTOM_TYPE) {
+          const scope = m.details as { requestId?: string; window?: number } | undefined;
+          if (tidyContinuation !== null && scope?.requestId === tidyContinuation.requestId && scope.window === win && tidyContinuation.window === win) {
+            tidyContinuation.seen = true;
+            continue;
+          }
+          m.content = "[note-context] (earlier idle tidy continuation — expired; no action required)";
+        } else if (m.customType === REMINDER_CUSTOM_TYPE) {
+          const scope = m.details as { window?: number } | undefined;
+          if (scope?.window === win) continue;
+          m.content = "[note-context] (earlier rollover reminder — expired; no action required)";
+        } else if (m.customType === MAINTENANCE_CUSTOM_TYPE) {
+          const scope = m.details as { attempt?: number; window?: number } | undefined;
+          if (activeAttempt !== null && scope?.attempt === activeAttempt && scope.window === win) continue;
+          m.content = `[note-context] (earlier maintenance request #${scope?.attempt ?? "?"} — completed; no action required)`;
+        }
+      }
+      return undefined;
+    });
+
+    pi.on("before_agent_start", async (event) => {
+      idleTidy.cancel();
+      const forced = event.systemPromptOptions.forceSystemPrompt;
+      if (forced !== undefined) {
+        return forced.includes(SYSTEM_PROMPT_SECTION) ? undefined : { systemPrompt: `${forced}\n\n${SYSTEM_PROMPT_SECTION}` };
+      }
+      event.systemPromptOptions.sections = { ...event.systemPromptOptions.sections, pi_curate: SYSTEM_PROMPT_SECTION };
+      return undefined;
+    });
+  };
+}
+
+export default createPiCurateExtension();
