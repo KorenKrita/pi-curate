@@ -8,6 +8,17 @@ export const NEW_CONTEXT_TOOL_NAME = "new_context";
 export const HISTORY_TOOL_NAME = "history";
 
 export type HistoryRole = "user" | "assistant" | "tool" | "compaction" | "branch_summary" | "notebook" | "bash" | "custom";
+export type PiMessageKind = "heartbeat" | "protocol" | "rollover";
+
+const PI_MESSAGE_KINDS: ReadonlySet<string> = new Set<PiMessageKind>(["heartbeat", "protocol", "rollover"]);
+
+export function getPiMessageKind(entry: unknown): PiMessageKind | undefined {
+  if (!entry || typeof entry !== "object") return undefined;
+  const details = (entry as { details?: unknown }).details;
+  if (!details || typeof details !== "object") return undefined;
+  const kind = (details as { piKind?: unknown }).piKind;
+  return typeof kind === "string" && PI_MESSAGE_KINDS.has(kind) ? (kind as PiMessageKind) : undefined;
+}
 
 export const PROTOCOL_CUSTOM_TYPES: ReadonlySet<string> = new Set([
   "pi-curate/reminder",
@@ -359,7 +370,8 @@ function toItem(
     case "branch_summary":
       return { id: e.id, role: "branch_summary", window, timestamp: e.timestamp, text: e.summary, label: "branch summary" };
     case "custom_message": {
-      if (PROTOCOL_CUSTOM_TYPES.has(e.customType)) return null;
+      const piKind = getPiMessageKind(e);
+      if (PROTOCOL_CUSTOM_TYPES.has(e.customType) || piKind === "protocol" || piKind === "rollover") return null;
       const text = contentText(e.content as string | readonly { type: string; text?: string }[]);
       const images = omitted ? [] : extractImages(e.content);
       if (!text.trim() && images.length === 0) return null;

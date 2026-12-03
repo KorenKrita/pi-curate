@@ -34,6 +34,7 @@ import {
   HISTORY_TOOL_NAME,
   NEW_CONTEXT_TOOL_NAME,
   PROTOCOL_CUSTOM_TYPES,
+  getPiMessageKind,
   indexBranch,
   listHistory,
   readHistory,
@@ -194,6 +195,9 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
     if (!config.enabled) return;
 
     const excludedCustomTypes = new Set<string>([...PROTOCOL_CUSTOM_TYPES, ...config.excludeCustomTypes]);
+    const isExcludedCustomMessage = (entry: { type: string; customType?: string; details?: unknown }): boolean =>
+      entry.type === "custom_message" &&
+      ((typeof entry.customType === "string" && excludedCustomTypes.has(entry.customType)) || getPiMessageKind(entry) !== undefined);
     const drafts = new Map<string, OutlineDraft>();
     const protocolCallKeys = new Set<string>();
     const activeOuterCalls = new Map<string, { toolName: string; assistantEntryId: string | null; innerNonCurate: boolean; invokedCurate: boolean }>();
@@ -324,7 +328,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       const excluded = new Set<string>();
       const pureAssistantIds = new Set<string>();
       for (const e of context) {
-        if (e.type === "custom_message" && excludedCustomTypes.has(e.customType)) {
+        if (isExcludedCustomMessage(e)) {
           excluded.add(e.id);
           continue;
         }
@@ -661,7 +665,9 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
           customType: isTidy ? TIDY_CONTINUE_CUSTOM_TYPE : CONTINUE_CUSTOM_TYPE,
           content: continueText,
           display: true,
-          details: nextTidyScope ? { requestId: nextTidyScope.requestId, window: nextWindow } : { window: nextWindow },
+          details: nextTidyScope
+            ? { piKind: "rollover", requestId: nextTidyScope.requestId, window: nextWindow }
+            : { piKind: "rollover", window: nextWindow },
         },
       ];
     }
@@ -1050,7 +1056,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
               customType: IDLE_TIDY_CUSTOM_TYPE,
               content: idleTidyText(outline),
               display: true,
-              details: { requestId, window: created.draft.window, draftId: created.draft.draftId },
+              details: { piKind: "protocol", requestId, window: created.draft.window, draftId: created.draft.draftId },
             },
             { triggerTurn: true, deliverAs: "followUp" },
           );
@@ -1115,7 +1121,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
           const bizBefore: SessionBoundaryDraft[] = [];
           const otherBefore: SessionBoundaryDraft[] = [];
           for (const d of event.entries) {
-            if (d.type === "custom_message" && !excludedCustomTypes.has(d.customType)) bizBefore.push(d);
+            if (d.type === "custom_message" && !isExcludedCustomMessage(d)) bizBefore.push(d);
             else otherBefore.push(d);
           }
           const [compDraft, ...restDrafts] = entries;
@@ -1146,7 +1152,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
                 customType: MAINTENANCE_CUSTOM_TYPE,
                 content: maintenanceRequestText(nextAttempt, renderOutlinePage(created.draft, 1, config), priorError),
                 display: true,
-                details: { attempt: nextAttempt, window: win, draftId: created.draft.draftId },
+                details: { piKind: "protocol", attempt: nextAttempt, window: win, draftId: created.draft.draftId },
               },
               { deliverAs: "steer" },
             );
@@ -1183,7 +1189,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
             customType: MAINTENANCE_CUSTOM_TYPE,
             content: maintenanceRequestText(1, renderOutlinePage(created.draft, 1, config)),
             display: true,
-            details: { attempt: 1, window: win, draftId: created.draft.draftId },
+            details: { piKind: "protocol", attempt: 1, window: win, draftId: created.draft.draftId },
           },
           { deliverAs: "steer" },
         );
@@ -1200,7 +1206,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
           customType: REMINDER_CUSTOM_TYPE,
           content: reminderText(renderOutlinePage(created.draft, 1, config)),
           display: true,
-          details: { window: win, draftId: created.draft.draftId },
+          details: { piKind: "protocol", window: win, draftId: created.draft.draftId },
         },
         { deliverAs: "steer" },
       );
@@ -1265,7 +1271,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       const bizBefore: SessionBoundaryDraft[] = [];
       const otherBefore: SessionBoundaryDraft[] = [];
       for (const d of event.entries) {
-        if (d.type === "custom_message" && !excludedCustomTypes.has(d.customType)) bizBefore.push(d);
+        if (d.type === "custom_message" && !isExcludedCustomMessage(d)) bizBefore.push(d);
         else otherBefore.push(d);
       }
       const [compDraft, ...restDrafts] = entries;

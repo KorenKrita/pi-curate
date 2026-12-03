@@ -829,4 +829,94 @@ describe("review e4ED permanent regressions", () => {
       session.dispose();
     }
   });
+
+  test("piKind convention: unknown customTypes tagged with details.piKind heartbeat/protocol/rollover are auto-excluded from outline & zero-tail even when excludeCustomTypes is empty", async () => {
+    let outline1 = "";
+    let hbId = "";
+    let protoId = "";
+    let hbRead = "";
+    let protoRead = "";
+    let emitted = false;
+    const { session, seen } = await createHost({
+      curateConfig: { excludeCustomTypes: [] },
+      beforeExtensions: [
+        (pi) => {
+          pi.on("turn_end", (event) => {
+            if (emitted) return undefined;
+            emitted = true;
+            return {
+              entries: [
+                ...event.entries,
+                {
+                  type: "custom_message",
+                  customType: "custom-keepalive",
+                  content: "KEEPALIVE_TAGGED_HEARTBEAT",
+                  display: false,
+                  details: { piKind: "heartbeat" },
+                },
+                {
+                  type: "custom_message",
+                  customType: "custom-nudge",
+                  content: "NUDGE_TAGGED_PROTOCOL",
+                  display: true,
+                  details: { piKind: "protocol" },
+                },
+              ],
+            };
+          });
+        },
+      ],
+      responses: (s) => [
+        record(s, fauxAssistantMessage([fauxToolCall("dump", { size: 700 })], { stopReason: "toolUse" })),
+        record(s, fauxAssistantMessage("Work done.")),
+        record(s, fauxAssistantMessage([fauxToolCall("new_context", {})], { stopReason: "toolUse" })),
+        record(s, (ctx) => {
+          const lastTool = [...ctx.messages].reverse().find((m) => m.role === "toolResult") as any;
+          outline1 = lastTool.content.map((c: any) => c.text).join("\n");
+          const draftId = parseDraftId(outline1);
+          return fauxAssistantMessage(
+            [fauxToolCall("new_context", { draftId, sections: { Task: "piKind verified." } })],
+            { stopReason: "toolUse" },
+          );
+        }),
+        record(s, fauxAssistantMessage("Scheduled.")),
+        record(s, () => fauxAssistantMessage([fauxToolCall("history", { id: hbId })], { stopReason: "toolUse" })),
+        record(s, (ctx) => {
+          const lastTool = [...ctx.messages].reverse().find((m) => m.role === "toolResult") as any;
+          hbRead = lastTool.content.map((c: any) => c.text).join("\n");
+          return fauxAssistantMessage([fauxToolCall("history", { id: protoId })], { stopReason: "toolUse" });
+        }),
+        record(s, (ctx) => {
+          const lastTool = [...ctx.messages].reverse().find((m) => m.role === "toolResult") as any;
+          protoRead = lastTool.content.map((c: any) => c.text).join("\n");
+          return fauxAssistantMessage("Verified in W2.");
+        }),
+      ],
+    });
+
+    try {
+      await session.prompt("Work.");
+      const branch = session.sessionManager.getBranch();
+      hbId = branch.find((e) => e.type === "custom_message" && e.customType === "custom-keepalive")!.id;
+      protoId = branch.find((e) => e.type === "custom_message" && e.customType === "custom-nudge")!.id;
+
+      await session.prompt("Roll over.");
+      await session.waitForIdle();
+
+      expect(outline1).not.toContain("KEEPALIVE_TAGGED_HEARTBEAT");
+      expect(outline1).not.toContain("NUDGE_TAGGED_PROTOCOL");
+      const comp = session.sessionManager.getBranch().find((e) => e.type === "compaction");
+      expect(comp).toBeDefined();
+      if (comp && comp.type === "compaction") expect(comp.firstKeptEntryId).toBe(comp.id);
+      const cont = session.sessionManager
+        .getBranch()
+        .find((e) => e.type === "custom_message" && e.customType === "pi-curate/continue");
+      expect((cont as any)?.details?.piKind).toBe("rollover");
+      expect(hbRead).toContain("KEEPALIVE_TAGGED_HEARTBEAT");
+      expect(protoRead).toContain("not found");
+      expect(seen.length).toBeGreaterThan(0);
+    } finally {
+      session.dispose();
+    }
+  });
 });
