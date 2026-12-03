@@ -474,7 +474,12 @@ export function renderOutlinePage(draft: OutlineDraft, pageNum: number, config: 
         `Pagination: ${totalCount} items across ${totalPages} pages. Do not paginate during ${draft.origin === "maintenance" ? "forced maintenance" : "idle tidy"}; cite only IDs shown on this page.`,
       );
     } else {
-      const middleHint = totalPages > 2 ? ` Pages 2–${totalPages - 1} hold older entries—open them only if you need an ID from them.` : "";
+      const middleHint =
+        totalPages === 3
+          ? " Page 2 holds older entries—open it only if you need an ID from it."
+          : totalPages > 3
+            ? ` Pages 2–${totalPages - 1} hold older entries—open them only if you need an ID from them.`
+            : "";
       lines.push(
         `Pagination: ${totalCount} items across ${totalPages} pages (oldest-first: inherited material and older entries start on page 1; latest work is on page ${totalPages}).${middleHint} Inspect page ${totalPages} via new_context({ draftId: "${draft.draftId}", page: ${totalPages} }) before submitting.`,
       );

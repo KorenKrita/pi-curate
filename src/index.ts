@@ -1226,8 +1226,12 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         return undefined;
       }
 
-      // Soft reminder zone
+      // Soft reminder zone (also check persisted current-window reminder so restarts never re-fire in the same window)
       if (idleTidy.activeRequest !== null || reminderShownForWindow === win || previewedThisRun) return undefined;
+      if (contextOf(ctx).some((e) => e.type === "custom_message" && e.customType === REMINDER_CUSTOM_TYPE)) {
+        reminderShownForWindow = win;
+        return undefined;
+      }
       const created = createLockedDraft(ctx, "reminder", "host", 0);
       if (!created.ok) return undefined;
       reminderShownForWindow = win;
