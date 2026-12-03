@@ -1,4 +1,4 @@
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { SessionBoundaryDraft, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { collectContextEdits, cutAt, effectiveContextMessages } from "./gate.ts";
 
 export const CURATE_DETAILS_KIND = "pi-curate/rollover";
@@ -185,8 +185,10 @@ export function buildResultToCallMap(
       if (respectEdits) {
         // Clear any prior same-ID call before applying this assistant's effective calls so an omitted or replaced
         // assistant never causes a subsequent toolResult to borrow an older call with the same toolCallId.
-        for (const part of e.message.content) {
-          if (part.type === "toolCall") latestCallById.delete(part.id);
+        if (Array.isArray(e.message.content)) {
+          for (const part of e.message.content) {
+            if (part.type === "toolCall") latestCallById.delete(part.id);
+          }
         }
         const eff = effectiveContextMessages(e, respectEdits);
         if (eff.length === 0) continue; // omitted assistant: never expose its toolCall args
@@ -207,7 +209,7 @@ export function buildResultToCallMap(
             skillPaths,
           });
         }
-      } else {
+      } else if (Array.isArray(e.message.content)) {
         for (const part of e.message.content) {
           if (part.type !== "toolCall") continue;
           const { summary, isExplicitDesc, skillPaths, fullSearchText } = summarizeToolCall(part.name, part.arguments);
@@ -272,8 +274,9 @@ export function extractImages(content: unknown): ImageAttachment[] {
   return out;
 }
 
-export function contentText(content: string | readonly { type: string; text?: string }[]): string {
+export function contentText(content: string | readonly { type: string; text?: string }[] | null | undefined): string {
   if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
   return content.map((c) => (c.type === "text" ? (c.text ?? "") : `[${c.type}]`)).join("\n");
 }
 
@@ -288,8 +291,11 @@ function renderLegacyNotebook(data: unknown): string | null {
   return entries.map(([k, v]) => `## ${k}\n${String(v).trim()}`).join("\n\n");
 }
 
-export function indexBranch(branch: readonly SessionEntry[]): HistoryItem[] {
-  const edits = collectContextEdits(branch);
+export function indexBranch(
+  branch: readonly SessionEntry[],
+  boundaryDrafts: readonly SessionBoundaryDraft[] = [],
+): HistoryItem[] {
+  const edits = collectContextEdits(branch, boundaryDrafts);
   // Respect context_edit(null) so hidden assistant toolCall args never leak via visible toolResult labels/search (fixes B6).
   const resultToCall = buildResultToCallMap(branch, edits);
   const items: HistoryItem[] = [];
@@ -330,9 +336,11 @@ function toItem(
         }
         case "assistant": {
           const parts: string[] = [];
-          for (const c of m.content) {
-            if (c.type === "text") parts.push(c.text);
-            else if (c.type === "toolCall" && c.name !== HISTORY_TOOL_NAME) parts.push(`${c.name}(${fullJson(c.arguments)})`);
+          if (Array.isArray(m.content)) {
+            for (const c of m.content) {
+              if (c.type === "text") parts.push(c.text);
+              else if (c.type === "toolCall" && c.name !== HISTORY_TOOL_NAME) parts.push(`${c.name}(${fullJson(c.arguments)})`);
+            }
           }
           const text = parts.join("\n");
           return { id: e.id, role: "assistant", window, timestamp: e.timestamp, text, label: firstLine(text), omitted: omitted || undefined };

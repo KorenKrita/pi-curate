@@ -62,7 +62,9 @@ export function agentDirOf(env: NodeJS.ProcessEnv = process.env): string {
   const explicit = env["PI_CODING_AGENT_DIR"];
   if (explicit) {
     if (explicit === "~") return home;
-    if (explicit.startsWith("~/") || explicit.startsWith("~\\")) return join(home, explicit.slice(2));
+    if (explicit.startsWith("~/") || (process.platform === "win32" && explicit.startsWith("~\\"))) {
+      return join(home, explicit.slice(2));
+    }
     return explicit;
   }
   return join(home, ".pi", "agent");

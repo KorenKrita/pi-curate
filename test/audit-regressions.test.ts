@@ -931,4 +931,126 @@ describe("full audit regressions — Block A (lifecycle, state machine, tree, ba
       h.dispose();
     }
   });
+
+  test("Follow-up A7: legacy out-of-window entry with null content does not crash indexBranch or buildOutlineDraft", () => {
+    const nullUser = mkEntry({ id: "u-null", type: "message", message: { role: "user", content: null, timestamp: 1 } });
+    const nullAsst = mkEntry({ id: "a-null", type: "message", message: { role: "assistant", content: null, timestamp: 2 } });
+    const comp = mkEntry({ id: "c-null", type: "compaction", summary: "prior", firstKeptEntryId: "u-ok", tokensBefore: 100 });
+    const okUser = mkEntry({ id: "u-ok", type: "message", message: { role: "user", content: "current work", timestamp: 3 } });
+    const branch = [nullUser, nullAsst, comp, okUser];
+
+    expect(() => indexBranch(branch)).not.toThrow();
+    const draft = buildOutlineDraft({
+      origin: "model",
+      sessionId: "s-null",
+      window: 2,
+      branch,
+      context: [comp, okUser],
+      snapshotCutoffId: "u-ok",
+      config: DEFAULT_CONFIG,
+      reason: "model",
+    });
+    expect(draft.byId.has("u-ok")).toBe(true);
+  });
+
+  test("Follow-up B13: agentDirOf leaves ~\\x untouched on POSIX platforms", () => {
+    if (process.platform !== "win32") {
+      expect(agentDirOf({ HOME: "/tmp/fakehome", PI_CODING_AGENT_DIR: "~\\x" })).toBe("~\\x");
+    }
+  });
+
+  test("Follow-up B2: indexBranch respects same-batch boundaryDrafts when filtering inherited sources", () => {
+    const u1 = mkEntry({ id: "u-b2", type: "message", message: { role: "user", content: "keep me", timestamp: 1 } });
+    const hideDraft: SessionBoundaryDraft[] = [{ type: "context_edit", targetId: "u-b2", replacement: null }];
+    const itemsAfterHide = indexBranch([u1], hideDraft);
+    expect(itemsAfterHide.find((i) => i.id === "u-b2")?.omitted).toBe(true);
+
+    const hideEntry = mkEntry({ id: "ed-b2", type: "context_edit", targetId: "u-b2", replacement: null });
+    const restoreDraft: SessionBoundaryDraft[] = [{ type: "context_edit", targetId: "u-b2", replacement: { content: "restored" } }];
+    const itemsAfterRestore = indexBranch([u1, hideEntry], restoreDraft);
+    expect(itemsAfterRestore.find((i) => i.id === "u-b2")?.omitted).toBeUndefined();
+  });
+
+  test("Follow-up B11: maintenance #2 created in same turn_end as peer context_edit stays valid and completes curated submission", async () => {
+    let edited = false;
+    const h = await createHost({
+      curateConfig: { reminderThresholdTokens: 8_000, fallbackThresholdTokens: 16_000 },
+      beforeExt: (pi) => {
+        pi.on("turn_end", (e, ctx) => {
+          const branch = ctx.sessionManager.getBranch();
+          const hasMaint1 = branch.some((x) => x.type === "custom_message" && x.customType === "pi-curate/maintenance");
+          if (!edited && hasMaint1) {
+            const firstUser = branch.find((x) => x.type === "message" && x.message.role === "user");
+            if (firstUser) {
+              edited = true;
+              return { entries: [...e.entries, { type: "context_edit", targetId: firstUser.id, replacement: { content: "updated user body" } }] };
+            }
+          }
+          return undefined;
+        });
+      },
+      responses: () => [
+        fauxAssistantMessage("initial big"),
+        (ctx) =>
+          fauxAssistantMessage(
+            [fauxToolCall("new_context", { draftId: parseDraftId(JSON.stringify(ctx.messages)), sections: { Task: "try1" } })],
+            { stopReason: "toolUse" },
+          ),
+        (ctx) => {
+          const maintMsgs = ctx.messages.filter(
+            (m) => (m as { role?: string; customType?: string }).role === "custom" && (m as { customType?: string }).customType === "pi-curate/maintenance",
+          );
+          const latestMaint = JSON.stringify(maintMsgs[maintMsgs.length - 1] ?? ctx.messages);
+          return fauxAssistantMessage(
+            [fauxToolCall("new_context", { draftId: parseDraftId(latestMaint), sections: { Task: "try2 curated" } })],
+            { stopReason: "toolUse" },
+          );
+        },
+        fauxAssistantMessage("end try2"),
+        fauxAssistantMessage("w2 after curated"),
+      ],
+    });
+    try {
+      await h.session.prompt("heavy payload ".repeat(9_000));
+      const comp = h.sessionManager.getBranch().find((e) => e.type === "compaction");
+      expect(comp).toBeDefined();
+      expect((comp?.type === "compaction" ? (comp.details as { curated?: boolean })?.curated : false)).toBe(true);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  test("Follow-up INC1: persisted system prompt delta in before_agent_start does not falsely disable live calibration", async () => {
+    let previewText = "";
+    let turn = 0;
+    const h = await createHost({
+      beforeExt: (pi) => {
+        pi.on("before_agent_start", (event) => {
+          turn++;
+          if (turn >= 2) {
+            event.systemPromptOptions.sections = {
+              ...event.systemPromptOptions.sections,
+              persisted_extra: "PERSISTED_DELTA_SECTION ".repeat(200),
+            };
+          }
+        });
+      },
+      responses: () => [
+        fauxAssistantMessage("turn 1"),
+        fauxAssistantMessage([fauxToolCall("new_context", {})], { stopReason: "toolUse" }),
+        (ctx) => {
+          previewText = lastToolText(ctx);
+          return fauxAssistantMessage("turn 2 done");
+        },
+      ],
+    });
+    try {
+      await h.session.prompt("first user turn");
+      await h.session.prompt("second user turn with persisted delta");
+      expect(previewText).toContain("[pi-curate outline]");
+      expect(previewText).toContain("live scale");
+    } finally {
+      h.dispose();
+    }
+  });
 });

@@ -561,11 +561,13 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       origin: DraftOrigin,
       reason: RolloverReason,
       minNetReclaim: number,
+      boundaryDrafts: readonly SessionBoundaryDraft[] = [],
     ): { ok: true; draft: OutlineDraft } | { ok: false; message: string } {
       const branch = branchOf(ctx);
       const context = contextOf(ctx);
       const activeProtocolCalls = effectiveProtocolCallKeys(branch);
-      const excluded = collectProtocolEntryIds(branch, context, activeProtocolCalls);
+      const edits = boundaryDrafts.length > 0 ? collectContextEdits(branch, boundaryDrafts) : undefined;
+      const excluded = collectProtocolEntryIds(branch, context, activeProtocolCalls, edits);
       const cutoffId = findSnapshotCutoffId(context, excluded);
       const inherited = readInheritedState(latestCompactionEntry(context));
 
@@ -602,6 +604,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         calibrated: cal.calibrated,
         excludedEntryIds: excluded,
         excludedCallKeys: activeProtocolCalls,
+        boundaryDrafts,
       });
 
       if (drafts.size >= 4) {
@@ -729,7 +732,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         return null;
       }
       const inherited = readInheritedState(latestCompactionEntry(context));
-      const readableIds = new Set(indexBranch(branch).filter((it) => !it.omitted).map((it) => it.id));
+      const readableIds = new Set(indexBranch(branch, boundaryDrafts).filter((it) => !it.omitted).map((it) => it.id));
       const sanitizedItems = inherited.items.map((it) => ({
         ...it,
         sources: it.sources.filter((s) => readableIds.has(s)),
@@ -1178,18 +1181,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
             },
             continueText,
           );
-          const bizBefore: SessionBoundaryDraft[] = [];
-          const otherBefore: SessionBoundaryDraft[] = [];
-          for (const d of event.entries) {
-            if (d.type === "custom_message") {
-              if (!isExcludedCustomMessage(d)) bizBefore.push(d);
-              else if (firstKeptEntryId === null) otherBefore.push(d);
-            } else {
-              otherBefore.push(d);
-            }
-          }
-          const [compDraft, ...restDrafts] = entries;
-          return { entries: [...otherBefore, compDraft!, ...bizBefore, ...restDrafts], continue: true };
+          return { entries: mergeBoundaryEntries(event.entries, entries), continue: true };
         }
         // Draft was invalidated by concurrent boundary edits: count this attempt as spent and fall through
         // to the maintenance state machine below so MAX_MAINTENANCE_ATTEMPTS stays a hard cap.
@@ -1223,7 +1215,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         if (maintenance.attempt < MAX_MAINTENANCE_ATTEMPTS) {
           const nextAttempt = maintenance.attempt + 1;
           const priorError = maintenance.lastError;
-          const created = createLockedDraft(ctx, "maintenance", "fallback", 0);
+          const created = createLockedDraft(ctx, "maintenance", "fallback", 0, event.entries);
           if (created.ok) {
             maintenance = { kind: "requested", attempt: nextAttempt, window: win, draftId: created.draft.draftId };
             syncBusy();
@@ -1245,7 +1237,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         const continueText = idleTidy.activeRequest !== null ? TIDY_CONTINUE : FALLBACK_CONTINUE;
         const fallbackEntries = buildMechanicalFallbackBoundary(ctx, continueText, event.entries);
         if (fallbackEntries) {
-          return { entries: [...event.entries, ...fallbackEntries], continue: true };
+          return { entries: mergeBoundaryEntries(event.entries, fallbackEntries), continue: true };
         }
         syncBusy();
         return undefined;
@@ -1261,11 +1253,11 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
           const continueText = idleTidy.activeRequest !== null ? TIDY_CONTINUE : FALLBACK_CONTINUE;
           const fallbackEntries = buildMechanicalFallbackBoundary(ctx, continueText, event.entries);
           if (fallbackEntries) {
-            return { entries: [...event.entries, ...fallbackEntries], continue: true };
+            return { entries: mergeBoundaryEntries(event.entries, fallbackEntries), continue: true };
           }
           return undefined;
         }
-        const created = createLockedDraft(ctx, "maintenance", "fallback", 0);
+        const created = createLockedDraft(ctx, "maintenance", "fallback", 0, event.entries);
         if (!created.ok) return undefined;
         maintenance = { kind: "requested", attempt: 1, window: win, draftId: created.draft.draftId };
         syncBusy();
@@ -1284,7 +1276,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       // Soft reminder zone (also check persisted current-window visible reminder so restarts never re-fire in the same window)
       if (idleTidy.activeRequest !== null || reminderShownForWindow === win || previewedThisRun) return undefined;
       const ctxEntries = contextOf(ctx);
-      const ctxEdits = collectContextEdits(ctxEntries);
+      const ctxEdits = collectContextEdits(ctxEntries, event.entries);
       if (
         ctxEntries.some((e) => {
           if (e.type !== "custom_message" || e.customType !== REMINDER_CUSTOM_TYPE) return false;
@@ -1296,7 +1288,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         reminderShownForWindow = win;
         return undefined;
       }
-      const created = createLockedDraft(ctx, "reminder", "host", 0);
+      const created = createLockedDraft(ctx, "reminder", "host", 0, event.entries);
       if (!created.ok) return undefined;
       reminderShownForWindow = win;
       pi.sendMessage(
@@ -1366,18 +1358,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         },
         continueText,
       );
-      const bizBefore: SessionBoundaryDraft[] = [];
-      const otherBefore: SessionBoundaryDraft[] = [];
-      for (const d of event.entries) {
-        if (d.type === "custom_message") {
-          if (!isExcludedCustomMessage(d)) bizBefore.push(d);
-          else if (firstKeptEntryId === null) otherBefore.push(d);
-        } else {
-          otherBefore.push(d);
-        }
-      }
-      const [compDraft, ...restDrafts] = entries;
-      return { entries: [...otherBefore, compDraft!, ...bizBefore, ...restDrafts], continue: true };
+      return { entries: mergeBoundaryEntries(event.entries, entries), continue: true };
     });
 
     pi.on("agent_settled", async (event, ctx) => {
@@ -1418,32 +1399,64 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       clearWindowTransientState();
     });
 
-    function checkUnpersistedSystemAugment(messages: readonly unknown[] | undefined, branch: readonly SessionEntry[]): void {
-      if (!Array.isArray(messages)) return;
-      const liveSysMsg = messages.find((m) => Boolean(m && typeof m === "object" && (m as { role?: string }).role === "system")) as
-        | { content?: unknown; sections?: Record<string, string> }
-        | undefined;
-      if (!liveSysMsg) return;
-      let persistedSys: { message: { content?: unknown; sections?: Record<string, string> } } | undefined;
-      for (let i = branch.length - 1; i >= 0; i--) {
-        const e = branch[i]!;
-        if (e.type === "message" && e.message.role === "system") {
-          persistedSys = e as unknown as { message: { content?: unknown; sections?: Record<string, string> } };
-          break;
+    function mergeBoundaryEntries(
+      eventEntries: readonly SessionBoundaryDraft[],
+      boundaryEntries: readonly SessionBoundaryDraft[],
+    ): SessionBoundaryDraft[] {
+      const [compDraft, ...restDrafts] = boundaryEntries;
+      const hasTail = compDraft?.type === "compaction" && compDraft.firstKeptEntryId !== null;
+      const bizBefore: SessionBoundaryDraft[] = [];
+      const otherBefore: SessionBoundaryDraft[] = [];
+      for (const d of eventEntries) {
+        if (d.type === "custom_message") {
+          if (!isExcludedCustomMessage(d)) bizBefore.push(d);
+          else if (!hasTail) otherBefore.push(d);
+        } else {
+          otherBefore.push(d);
         }
       }
-      if (persistedSys) {
-        const liveLen = JSON.stringify(liveSysMsg.content ?? "").length + JSON.stringify(liveSysMsg.sections ?? {}).length;
+      return [...otherBefore, compDraft!, ...bizBefore, ...restDrafts];
+    }
+
+    function checkUnpersistedSystemAugment(messages: readonly unknown[] | undefined, ctx: ExtensionContext): void {
+      if (!Array.isArray(messages)) return;
+      const liveSys = messages.filter(
+        (m): m is { role: "system"; content?: unknown; sections?: Record<string, string> } =>
+          Boolean(m && typeof m === "object" && (m as { role?: string }).role === "system"),
+      );
+      if (liveSys.length === 0) return;
+      let persistedSys: Array<{ content?: unknown; sections?: Record<string, string> }> = [];
+      try {
+        const sm = ctx.sessionManager as unknown as { buildSessionContext?: () => { messages: unknown[] } };
+        const built = typeof sm.buildSessionContext === "function" ? sm.buildSessionContext().messages : [];
+        persistedSys = built.filter(
+          (m): m is { content?: unknown; sections?: Record<string, string> } =>
+            Boolean(m && typeof m === "object" && (m as { role?: string }).role === "system"),
+        );
+      } catch {
+        persistedSys = branchOf(ctx)
+          .filter((e): e is Extract<SessionEntry, { type: "message" }> => e.type === "message" && e.message.role === "system")
+          .map((e) => e.message as unknown as { content?: unknown; sections?: Record<string, string> });
+      }
+      if (persistedSys.length === 0) return;
+      if (liveSys.length !== persistedSys.length) {
+        sawUnpersistedSystemAugment = true;
+        return;
+      }
+      for (let i = 0; i < liveSys.length; i++) {
+        const liveLen = JSON.stringify(liveSys[i]!.content ?? "").length + JSON.stringify(liveSys[i]!.sections ?? {}).length;
         const storedLen =
-          JSON.stringify(persistedSys.message.content ?? "").length +
-          JSON.stringify(persistedSys.message.sections ?? {}).length;
-        if (Math.abs(liveLen - storedLen) > 64) sawUnpersistedSystemAugment = true;
+          JSON.stringify(persistedSys[i]!.content ?? "").length + JSON.stringify(persistedSys[i]!.sections ?? {}).length;
+        if (Math.abs(liveLen - storedLen) > 64) {
+          sawUnpersistedSystemAugment = true;
+          return;
+        }
       }
     }
 
     // Detect request-local system prompt augmentation (context_with_system) so calibration safely falls back to 1.0 (fixes B7).
     pi.on("context_with_system" as any, (event: any, ctx: ExtensionContext) => {
-      checkUnpersistedSystemAugment(event?.messages, branchOf(ctx));
+      checkUnpersistedSystemAugment(event?.messages, ctx);
       const persisted = estimateSystemOverheadTokens(ctx, pi);
       const liveSys = typeof event?.systemPrompt === "string" ? estimateTextTokens(event.systemPrompt) : null;
       const getPrompt = (ctx as unknown as { getSystemPrompt?: () => string | undefined }).getSystemPrompt;
@@ -1460,7 +1473,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
     pi.on("context", async (event, ctx) => {
       const branch = branchOf(ctx);
       const win = currentWindow(branch);
-      checkUnpersistedSystemAugment(event.messages, branch);
+      checkUnpersistedSystemAugment(event.messages, ctx);
       const activeAttempt = maintenance.kind === "requested" ? maintenance.attempt : null;
       for (const m of event.messages) {
         if (m.role !== "custom") continue;

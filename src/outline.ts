@@ -179,11 +179,12 @@ function buildOutlineData(
   calibrationFactor: number,
   excludedEntryIds: ReadonlySet<string>,
   excludedCallKeys: ReadonlySet<string>,
+  boundaryDrafts: readonly SessionBoundaryDraft[] = [],
 ): { inheritedSections: HandoffSection[]; items: OutlineEntry[] } {
-  const edits = collectContextEdits(branch);
+  const edits = collectContextEdits(branch, boundaryDrafts);
   const latestComp = latestCompactionEntry(context);
   const inherited = readInheritedState(latestComp);
-  const readableIds = new Set(indexBranch(branch).filter((it) => !it.omitted).map((it) => it.id));
+  const readableIds = new Set(indexBranch(branch, boundaryDrafts).filter((it) => !it.omitted).map((it) => it.id));
   const items: OutlineEntry[] = [];
 
   for (const it of inherited.items) {
@@ -579,10 +580,12 @@ export function buildOutlineDraft(params: {
   calibrated?: boolean;
   excludedEntryIds?: ReadonlySet<string>;
   excludedCallKeys?: ReadonlySet<string>;
+  boundaryDrafts?: readonly SessionBoundaryDraft[];
 }): OutlineDraft {
   const factor = params.calibrationFactor ?? 1;
   const excluded = params.excludedEntryIds ?? new Set<string>();
   const excludedKeys = params.excludedCallKeys ?? new Set<string>();
+  const boundaryDrafts = params.boundaryDrafts ?? [];
   const { inheritedSections, items } = buildOutlineData(
     params.branch,
     params.context,
@@ -591,6 +594,7 @@ export function buildOutlineDraft(params: {
     factor,
     excluded,
     excludedKeys,
+    boundaryDrafts,
   );
   const inheritedSectionByName = new Map<string, HandoffSection>();
   for (const s of inheritedSections) inheritedSectionByName.set(s.name, s);
@@ -623,7 +627,7 @@ export function buildOutlineDraft(params: {
     window: params.window,
     lastCompactionId: lastComp?.id ?? null,
     snapshotCutoffId: params.snapshotCutoffId,
-    coveredFingerprint: computeCoveredFingerprint(params.context, params.snapshotCutoffId, [], params.branch),
+    coveredFingerprint: computeCoveredFingerprint(params.context, params.snapshotCutoffId, boundaryDrafts, params.branch),
     inheritedSections,
     inheritedSectionByName,
     items,
