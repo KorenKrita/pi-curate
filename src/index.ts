@@ -423,15 +423,20 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         return { firstKeptEntryId: null, cleanupEdits: [] };
       }
 
-      // If the earliest post-cutoff business entry is a late toolResult whose assistant call lies before cutoff,
-      // pull the cut back to that assistant entry so toolCall/toolResult pairing stays intact.
+      // Pull the cut back to the earliest in-window owning assistant for any visible late business toolResult
+      // in the kept tail (even when an external user message was appended before the late toolResult).
       let cutIdx = firstNewBizIdx;
-      const firstBiz = context[cutIdx]!;
-      if (firstBiz.type === "message" && firstBiz.message.role === "toolResult") {
-        const callLookup = buildResultToCallMap(branch, edits);
-        const meta = callLookup.get(firstBiz.id);
+      let callLookup: Map<string, ReturnType<typeof buildResultToCallMap> extends Map<string, infer V> ? V : never> | null = null;
+      for (let i = firstNewBizIdx; i < context.length; i++) {
+        const e = context[i]!;
+        if (pureProtocolEntryIds.has(e.id)) continue;
+        if (e.type !== "message" || e.message.role !== "toolResult") continue;
+        if (e.message.toolName === HISTORY_TOOL_NAME || e.message.toolName === NEW_CONTEXT_TOOL_NAME) continue;
+        if (effectiveContextMessages(e, edits).length === 0) continue;
+        callLookup ??= buildResultToCallMap(branch, edits);
+        const meta = callLookup.get(e.id);
         if (meta) {
-          const callIdx = context.findIndex((e) => e.id === meta.assistantEntryId);
+          const callIdx = context.findIndex((entry) => entry.id === meta.assistantEntryId);
           if (callIdx >= start && callIdx < cutIdx) cutIdx = callIdx;
         }
       }
@@ -1103,15 +1108,22 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
           }
           syncBusy();
           const outline = renderOutlinePage(created.draft, 1, config);
-          pi.sendMessage(
-            {
-              customType: IDLE_TIDY_CUSTOM_TYPE,
-              content: idleTidyText(outline),
-              display: true,
-              details: { piKind: "protocol", requestId, window: created.draft.window, draftId: created.draft.draftId },
-            },
-            { triggerTurn: true, deliverAs: "followUp" },
-          );
+          try {
+            pi.sendMessage(
+              {
+                customType: IDLE_TIDY_CUSTOM_TYPE,
+                content: idleTidyText(outline),
+                display: true,
+                details: { piKind: "protocol", requestId, window: created.draft.window, draftId: created.draft.draftId },
+              },
+              { triggerTurn: true, deliverAs: "followUp" },
+            );
+          } catch (err) {
+            drafts.delete(created.draft.draftId);
+            idleTidy.abortPending(requestId);
+            syncBusy();
+            throw err;
+          }
         },
       );
     });
@@ -1132,17 +1144,12 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         }
         // Check fingerprint INCLUDING any context_edit drafts proposed earlier in this boundary batch (fixes A3/B3)
         const validityErr = isDraftStillValid(pending.draft, ctx, event.entries);
-        if (validityErr && !validityErr.includes("already consumed")) {
-          maintenance = { kind: "idle" };
-          syncBusy();
-          return undefined;
-        }
-        // Verify consumed draft's covered range matches boundary edits explicitly
         const context = contextOf(ctx);
         const lastComp = latestCompactionEntry(context);
         const cutStillOnBranch =
           pending.draft.snapshotCutoffId === null || context.some((e) => e.id === pending.draft.snapshotCutoffId);
         const fpMatches =
+          (!validityErr || validityErr.includes("already consumed")) &&
           (lastComp?.id ?? null) === pending.draft.lastCompactionId &&
           cutStillOnBranch &&
           computeCoveredFingerprint(context, pending.draft.snapshotCutoffId, event.entries, branchOf(ctx)) === pending.draft.coveredFingerprint;
@@ -1174,14 +1181,34 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
           const bizBefore: SessionBoundaryDraft[] = [];
           const otherBefore: SessionBoundaryDraft[] = [];
           for (const d of event.entries) {
-            if (d.type === "custom_message" && !isExcludedCustomMessage(d)) bizBefore.push(d);
-            else otherBefore.push(d);
+            if (d.type === "custom_message") {
+              if (!isExcludedCustomMessage(d)) bizBefore.push(d);
+              else if (firstKeptEntryId === null) otherBefore.push(d);
+            } else {
+              otherBefore.push(d);
+            }
           }
           const [compDraft, ...restDrafts] = entries;
           return { entries: [...otherBefore, compDraft!, ...bizBefore, ...restDrafts], continue: true };
         }
-        maintenance = { kind: "idle" };
-        syncBusy();
+        // Draft was invalidated by concurrent boundary edits: count this attempt as spent and fall through
+        // to the maintenance state machine below so MAX_MAINTENANCE_ATTEMPTS stays a hard cap.
+        if (maintenance.kind === "requested") {
+          maintenance = {
+            ...maintenance,
+            lastError: validityErr ?? "previous submission draft expired due to concurrent context edits",
+          };
+        } else {
+          syncBusy();
+          return undefined;
+        }
+      }
+
+      if (event.entries.some((e) => e.type === "compaction")) {
+        if (maintenance.kind === "requested") {
+          maintenance = { kind: "idle" };
+          syncBusy();
+        }
         return undefined;
       }
 
@@ -1215,12 +1242,10 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         // Exhausted 2 maintenance attempts -> honest mechanical fallback
         maintenance = { kind: "idle" };
         maintenanceExhaustedForWindow = win;
-        if (!event.entries.some((e) => e.type === "compaction")) {
-          const continueText = idleTidy.activeRequest !== null ? TIDY_CONTINUE : FALLBACK_CONTINUE;
-          const fallbackEntries = buildMechanicalFallbackBoundary(ctx, continueText, event.entries);
-          if (fallbackEntries) {
-            return { entries: [...event.entries, ...fallbackEntries], continue: true };
-          }
+        const continueText = idleTidy.activeRequest !== null ? TIDY_CONTINUE : FALLBACK_CONTINUE;
+        const fallbackEntries = buildMechanicalFallbackBoundary(ctx, continueText, event.entries);
+        if (fallbackEntries) {
+          return { entries: [...event.entries, ...fallbackEntries], continue: true };
         }
         syncBusy();
         return undefined;
@@ -1233,12 +1258,10 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
 
       if (zone === "fallback") {
         if (maintenanceExhaustedForWindow === win) {
-          if (!event.entries.some((e) => e.type === "compaction")) {
-            const continueText = idleTidy.activeRequest !== null ? TIDY_CONTINUE : FALLBACK_CONTINUE;
-            const fallbackEntries = buildMechanicalFallbackBoundary(ctx, continueText, event.entries);
-            if (fallbackEntries) {
-              return { entries: [...event.entries, ...fallbackEntries], continue: true };
-            }
+          const continueText = idleTidy.activeRequest !== null ? TIDY_CONTINUE : FALLBACK_CONTINUE;
+          const fallbackEntries = buildMechanicalFallbackBoundary(ctx, continueText, event.entries);
+          if (fallbackEntries) {
+            return { entries: [...event.entries, ...fallbackEntries], continue: true };
           }
           return undefined;
         }
@@ -1258,9 +1281,18 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         return undefined;
       }
 
-      // Soft reminder zone (also check persisted current-window reminder so restarts never re-fire in the same window)
+      // Soft reminder zone (also check persisted current-window visible reminder so restarts never re-fire in the same window)
       if (idleTidy.activeRequest !== null || reminderShownForWindow === win || previewedThisRun) return undefined;
-      if (contextOf(ctx).some((e) => e.type === "custom_message" && e.customType === REMINDER_CUSTOM_TYPE)) {
+      const ctxEntries = contextOf(ctx);
+      const ctxEdits = collectContextEdits(ctxEntries);
+      if (
+        ctxEntries.some((e) => {
+          if (e.type !== "custom_message" || e.customType !== REMINDER_CUSTOM_TYPE) return false;
+          if (effectiveContextMessages(e, ctxEdits).length === 0) return false;
+          const scopeWin = (e.details as { window?: number } | undefined)?.window;
+          return scopeWin === undefined || scopeWin === win;
+        })
+      ) {
         reminderShownForWindow = win;
         return undefined;
       }
@@ -1337,8 +1369,12 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       const bizBefore: SessionBoundaryDraft[] = [];
       const otherBefore: SessionBoundaryDraft[] = [];
       for (const d of event.entries) {
-        if (d.type === "custom_message" && !isExcludedCustomMessage(d)) bizBefore.push(d);
-        else otherBefore.push(d);
+        if (d.type === "custom_message") {
+          if (!isExcludedCustomMessage(d)) bizBefore.push(d);
+          else if (firstKeptEntryId === null) otherBefore.push(d);
+        } else {
+          otherBefore.push(d);
+        }
       }
       const [compDraft, ...restDrafts] = entries;
       return { entries: [...otherBefore, compDraft!, ...bizBefore, ...restDrafts], continue: true };
@@ -1352,9 +1388,11 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       if (wasIdleTidy && !scheduled && !proposal) {
         dropDraftsByOrigin("idle_tidy");
       }
-      // On abort, Pi skips agent_before_settle: unconditionally clear pending schedule & maintenance so busy converges to idle (fixes B9 & A12)
+      // On abort, Pi skips agent_before_settle or cancels continuation: clear all pending rollover/tidy state so busy converges to idle.
       if (event.aborted || runAborted) {
         scheduled = null;
+        tidyContinuation = null;
+        dropDraftsByOrigin("idle_tidy");
         if (maintenance.kind === "requested") maintenance = { kind: "idle" };
         runAborted = false;
       }
@@ -1367,6 +1405,9 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       clearWindowTransientState();
     });
     pi.on("session_tree", () => {
+      idleTidy.reset();
+      reminderShownForWindow = null;
+      maintenanceExhaustedForWindow = null;
       clearWindowTransientState();
     });
     pi.on("session_start", () => {
@@ -1377,8 +1418,32 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       clearWindowTransientState();
     });
 
+    function checkUnpersistedSystemAugment(messages: readonly unknown[] | undefined, branch: readonly SessionEntry[]): void {
+      if (!Array.isArray(messages)) return;
+      const liveSysMsg = messages.find((m) => Boolean(m && typeof m === "object" && (m as { role?: string }).role === "system")) as
+        | { content?: unknown; sections?: Record<string, string> }
+        | undefined;
+      if (!liveSysMsg) return;
+      let persistedSys: { message: { content?: unknown; sections?: Record<string, string> } } | undefined;
+      for (let i = branch.length - 1; i >= 0; i--) {
+        const e = branch[i]!;
+        if (e.type === "message" && e.message.role === "system") {
+          persistedSys = e as unknown as { message: { content?: unknown; sections?: Record<string, string> } };
+          break;
+        }
+      }
+      if (persistedSys) {
+        const liveLen = JSON.stringify(liveSysMsg.content ?? "").length + JSON.stringify(liveSysMsg.sections ?? {}).length;
+        const storedLen =
+          JSON.stringify(persistedSys.message.content ?? "").length +
+          JSON.stringify(persistedSys.message.sections ?? {}).length;
+        if (Math.abs(liveLen - storedLen) > 64) sawUnpersistedSystemAugment = true;
+      }
+    }
+
     // Detect request-local system prompt augmentation (context_with_system) so calibration safely falls back to 1.0 (fixes B7).
     pi.on("context_with_system" as any, (event: any, ctx: ExtensionContext) => {
+      checkUnpersistedSystemAugment(event?.messages, branchOf(ctx));
       const persisted = estimateSystemOverheadTokens(ctx, pi);
       const liveSys = typeof event?.systemPrompt === "string" ? estimateTextTokens(event.systemPrompt) : null;
       const getPrompt = (ctx as unknown as { getSystemPrompt?: () => string | undefined }).getSystemPrompt;
@@ -1395,26 +1460,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
     pi.on("context", async (event, ctx) => {
       const branch = branchOf(ctx);
       const win = currentWindow(branch);
-      const liveSysMsg = event.messages.find((m) => (m as { role?: string }).role === "system") as
-        | { content?: unknown; sections?: Record<string, string> }
-        | undefined;
-      if (liveSysMsg) {
-        let persistedSys: { message: { content?: unknown; sections?: Record<string, string> } } | undefined;
-        for (let i = branch.length - 1; i >= 0; i--) {
-          const e = branch[i]!;
-          if (e.type === "message" && e.message.role === "system") {
-            persistedSys = e as unknown as { message: { content?: unknown; sections?: Record<string, string> } };
-            break;
-          }
-        }
-        if (persistedSys) {
-          const liveLen = JSON.stringify(liveSysMsg.content ?? "").length + JSON.stringify(liveSysMsg.sections ?? {}).length;
-          const storedLen =
-            JSON.stringify(persistedSys.message.content ?? "").length +
-            JSON.stringify(persistedSys.message.sections ?? {}).length;
-          if (Math.abs(liveLen - storedLen) > 64) sawUnpersistedSystemAugment = true;
-        }
-      }
+      checkUnpersistedSystemAugment(event.messages, branch);
       const activeAttempt = maintenance.kind === "requested" ? maintenance.attempt : null;
       for (const m of event.messages) {
         if (m.role !== "custom") continue;
@@ -1430,8 +1476,13 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
           }
           m.content = "[pi-curate] (earlier idle tidy continuation — expired; no action required)";
         } else if (m.customType === REMINDER_CUSTOM_TYPE) {
-          const scope = m.details as { window?: number } | undefined;
-          if (scope?.window === win && activeAttempt === null) continue;
+          const scope = m.details as { window?: number; draftId?: string } | undefined;
+          if (scope?.window === win && activeAttempt === null) {
+            if (!scope.draftId || drafts.has(scope.draftId)) continue;
+            m.content =
+              "[pi-curate] (earlier rollover reminder — supplied draftId expired after restart; optional: call new_context() for a fresh outline if you want to roll over)";
+            continue;
+          }
           m.content = "[pi-curate] (earlier rollover reminder — expired; no action required)";
         } else if (m.customType === MAINTENANCE_CUSTOM_TYPE) {
           const scope = m.details as { attempt?: number; window?: number } | undefined;

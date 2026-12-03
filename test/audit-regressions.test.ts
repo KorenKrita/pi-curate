@@ -1,6 +1,28 @@
-import { describe, expect, test } from "bun:test";
-import type { SessionBoundaryDraft, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_CONFIG } from "../src/config.ts";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Type } from "typebox";
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+  type FauxResponseStep,
+  type TranscriptContext,
+} from "@earendil-works/pi-ai";
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+  type ExtensionFactory,
+  type SessionBoundaryDraft,
+  type SessionEntry,
+} from "@earendil-works/pi-coding-agent";
+import { agentDirOf, DEFAULT_CONFIG } from "../src/config.ts";
+import { createPiCurateExtension } from "../src/index.ts";
+import type { ScheduleIdle } from "../src/idle-tidy.ts";
 import { computeSameModelCalibration, estimateTextTokens, hasDroppableContext, projectCut } from "../src/gate.ts";
 import {
   buildResultToCallMap,
@@ -427,5 +449,486 @@ describe("full audit regressions — Block B (history, outline, gate, budgets)",
     expect(normalizeReadStart(res!.target.text, -3)).toBe(0);
     // Offset 1 splits the leading surrogate pair "😀" -> cutAt backs up to 0
     expect(normalizeReadStart(res!.target.text, 1)).toBe(0);
+  });
+});
+
+describe("full audit regressions — Block A (lifecycle, state machine, tree, batching, config)", () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), "pi-curate-audit-a-"));
+  const savedAgentDir = process.env["PI_CODING_AGENT_DIR"];
+  let hostSeq = 0;
+
+  afterAll(() => {
+    if (savedAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"];
+    else process.env["PI_CODING_AGENT_DIR"] = savedAgentDir;
+    rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  function parseDraftId(text: string): string {
+    const m = /draftId=(d-[0-9a-f]+)/.exec(text);
+    if (!m) throw new Error(`Missing draftId in:\n${text}`);
+    return m[1]!;
+  }
+
+  function lastToolText(ctx: TranscriptContext): string {
+    const tr = [...ctx.messages].reverse().find((m) => m.role === "toolResult");
+    if (!tr || !Array.isArray(tr.content)) return "";
+    return tr.content
+      .filter((c): c is { type: "text"; text: string } => c.type === "text")
+      .map((c) => c.text)
+      .join("\n");
+  }
+
+  async function createHost(opts: {
+    responses: (seen: TranscriptContext[]) => FauxResponseStep[];
+    curateConfig?: Record<string, unknown>;
+    contextWindow?: number;
+    beforeExt?: ExtensionFactory;
+    afterExt?: ExtensionFactory;
+    sessionManager?: SessionManager;
+    customTools?: ExtensionFactory;
+  }) {
+    const agentDir = join(tmpRoot, `h-${++hostSeq}`);
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ compaction: { reserveTokens: 1_000, keepRecentTokens: 400 } }));
+    process.env["PI_CODING_AGENT_DIR"] = agentDir;
+
+    const timers: Array<{ fire: () => void; cancelled: boolean }> = [];
+    const scheduleIdle: ScheduleIdle = (cb) => {
+      const t = { cancelled: false, fire: () => { if (!t.cancelled) cb(); } };
+      timers.push(t);
+      return () => { t.cancelled = true; };
+    };
+    const busEvents: string[] = [];
+    const spyExt: ExtensionFactory = (pi) => {
+      pi.events.on("pi-curate:busy", () => busEvents.push("busy"));
+      pi.events.on("pi-curate:idle", () => busEvents.push("idle"));
+    };
+
+    const provider = fauxProvider({
+      provider: `faux-aud-${hostSeq}`,
+      models: [{ id: "m-audit", name: "Audit Model", contextWindow: opts.contextWindow ?? 150_000, maxTokens: 4_096, reasoning: false }],
+    });
+    const seen: TranscriptContext[] = [];
+    provider.setResponses(
+      opts.responses(seen).map((step) => (ctx: TranscriptContext, ...rest: unknown[]) => {
+        seen.push(structuredClone(ctx));
+        return typeof step === "function" ? (step as (c: TranscriptContext, ...a: unknown[]) => ReturnType<typeof fauxAssistantMessage>)(ctx, ...rest) : step;
+      }),
+    );
+
+    const factories: ExtensionFactory[] = [
+      spyExt,
+      ...(opts.customTools ? [opts.customTools] : []),
+      ...(opts.beforeExt ? [opts.beforeExt] : []),
+      createPiCurateExtension({
+        config: { minReclaimTokens: 0, idleTidyMinContextTokens: 0, idleTidyMinReclaimTokens: 0, ...opts.curateConfig },
+        scheduleIdle,
+      }),
+      ...(opts.afterExt ? [opts.afterExt] : []),
+    ];
+
+    const loader = new DefaultResourceLoader({
+      cwd: tmpRoot,
+      agentDir,
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      extensionFactories: factories,
+    });
+    await loader.reload();
+
+    const runtime = await ModelRuntime.create({
+      authPath: join(agentDir, "auth.json"),
+      modelsPath: join(agentDir, "models.json"),
+    });
+    runtime.registerNativeProvider(provider.provider);
+    (runtime as unknown as { hasConfiguredAuth: () => boolean }).hasConfiguredAuth = () => true;
+
+    const sessionManager = opts.sessionManager ?? SessionManager.inMemory(tmpRoot);
+    const { session } = await createAgentSession({
+      cwd: tmpRoot,
+      agentDir,
+      model: provider.getModel(),
+      thinkingLevel: "off",
+      modelRuntime: runtime,
+      sessionManager,
+      settingsManager: SettingsManager.inMemory({ compaction: { enabled: false } }),
+      resourceLoader: loader,
+    });
+    await session.bindExtensions({ mode: "rpc" });
+    return {
+      session,
+      sessionManager,
+      seen,
+      timers,
+      busEvents,
+      dispose: () => {
+        session.dispose();
+      },
+    };
+  }
+
+  test("A12: agentDirOf expands leading tilde in PI_CODING_AGENT_DIR consistently with host", () => {
+    expect(agentDirOf({ HOME: "/tmp/fakehome", PI_CODING_AGENT_DIR: "~/curate-x" })).toBe("/tmp/fakehome/curate-x");
+    expect(agentDirOf({ HOME: "/tmp/fakehome", PI_CODING_AGENT_DIR: "~" })).toBe("/tmp/fakehome");
+    expect(agentDirOf({ HOME: "/tmp/fakehome", PI_CODING_AGENT_DIR: "/abs/dir" })).toBe("/abs/dir");
+  });
+
+  test("B2 & B8: aborting after idle-tidy boundary proposal releases busy->idle and prevents stale stop directive on non-user wake", async () => {
+    let shouldAbort = false;
+    let wokeWithLiveStop = false;
+    const h = await createHost({
+      curateConfig: { idleTidyEnabled: true },
+      afterExt: (pi) => {
+        pi.on("agent_before_settle", (e, ctx) => {
+          if (shouldAbort && e.entries.some((d) => d.type === "compaction")) {
+            shouldAbort = false;
+            ctx.abort();
+          }
+        });
+      },
+      responses: () => [
+        fauxAssistantMessage("work finished"),
+        (ctx) => {
+          const allText = JSON.stringify(ctx.messages);
+          shouldAbort = true;
+          return fauxAssistantMessage(
+            [fauxToolCall("new_context", { draftId: parseDraftId(allText), sections: { Task: "idle handoff" } })],
+            { stopReason: "toolUse" },
+          );
+        },
+        fauxAssistantMessage("closing"),
+        (ctx) => {
+          wokeWithLiveStop = JSON.stringify(ctx.messages).includes("End this run now.");
+          return fauxAssistantMessage("awake");
+        },
+      ],
+    });
+    try {
+      await h.session.prompt("ordinary work ".repeat(200), { source: "rpc" });
+      await h.session.waitForIdle();
+      expect(h.timers.length).toBeGreaterThan(0);
+      h.timers[h.timers.length - 1]!.fire();
+      await h.session.waitForIdle();
+      expect(h.busEvents).toEqual(["busy", "idle"]);
+
+      await h.session.sendCustomMessage({ customType: "job-done", content: "Background job done", display: true }, { triggerTurn: true });
+      await h.session.waitForIdle();
+      expect(wokeWithLiveStop).toBe(false);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  test("B3: with kept post-cutoff tail, excluded protocol custom_messages from earlier boundary handlers do not leak into W2", async () => {
+    let draftId = "";
+    let armed = false;
+    let w2Text = "";
+    const h = await createHost({
+      beforeExt: (pi) => {
+        pi.on("agent_before_settle", (e) => {
+          if (!armed) return;
+          armed = false;
+          return {
+            entries: [
+              ...e.entries,
+              { type: "custom_message", customType: "note-context/reminder", content: "PEER_REMINDER", display: true },
+              { type: "custom_message", customType: "custom-nudge", content: "TAGGED_PROTOCOL", display: true, details: { piKind: "protocol" } },
+              { type: "custom_message", customType: "business-note", content: "HAND_OFF_FACT", display: true },
+            ],
+          };
+        });
+      },
+      responses: () => [
+        fauxAssistantMessage([fauxToolCall("new_context", {})], { stopReason: "toolUse" }),
+        (ctx) => {
+          draftId = parseDraftId(lastToolText(ctx));
+          return fauxAssistantMessage("Preview done");
+        },
+        () => {
+          armed = true;
+          return fauxAssistantMessage([fauxToolCall("new_context", { draftId, sections: { Task: "carry" } })], { stopReason: "toolUse" });
+        },
+        fauxAssistantMessage("submitted"),
+        (ctx) => {
+          w2Text = JSON.stringify(ctx.messages);
+          return fauxAssistantMessage("ok");
+        },
+      ],
+    });
+    try {
+      await h.session.prompt("preview task");
+      await h.session.prompt("REAL_SECOND_USER");
+      expect(w2Text).toContain("REAL_SECOND_USER");
+      expect(w2Text).toContain("HAND_OFF_FACT");
+      expect(w2Text).not.toContain("PEER_REMINDER");
+      expect(w2Text).not.toContain("TAGGED_PROTOCOL");
+    } finally {
+      h.dispose();
+    }
+  });
+
+  test("B4: concurrent boundary context_edit invalidating maintenance attempt #2 exhausts cap instead of looping back to #1", async () => {
+    let edited = false;
+    const h = await createHost({
+      curateConfig: { reminderThresholdTokens: 8_000, fallbackThresholdTokens: 16_000 },
+      beforeExt: (pi) => {
+        pi.on("turn_end", (e, ctx) => {
+          const branch = ctx.sessionManager.getBranch();
+          const mCount = branch.filter((x) => x.type === "custom_message" && x.customType === "pi-curate/maintenance").length;
+          if (!edited && mCount === 2) {
+            const firstUser = branch.find((x) => x.type === "message" && x.message.role === "user");
+            if (firstUser) {
+              edited = true;
+              return { entries: [...e.entries, { type: "context_edit", targetId: firstUser.id, replacement: { content: "edited user" } }] };
+            }
+          }
+          return undefined;
+        });
+      },
+      responses: () => [
+        fauxAssistantMessage("first miss"),
+        fauxAssistantMessage("second miss"),
+        (ctx) => {
+          const allText = JSON.stringify(ctx.messages);
+          return fauxAssistantMessage([fauxToolCall("new_context", { draftId: parseDraftId(allText), sections: { Task: "try2" } })], { stopReason: "toolUse" });
+        },
+        fauxAssistantMessage("after edit"),
+        fauxAssistantMessage("done"),
+      ],
+    });
+    try {
+      await h.session.prompt("heavy payload ".repeat(8_000));
+      const maint = h.sessionManager
+        .getBranch()
+        .filter((e) => e.type === "custom_message" && e.customType === "pi-curate/maintenance")
+        .map((e) => (e.type === "custom_message" ? (e.details as { attempt?: number })?.attempt : undefined));
+      expect(maint).toEqual([1, 2]);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  test("A4/A6/A7/B5: session_tree resets idle-tidy timer, soft reminder window, and maintenance exhaustion across sibling branches", async () => {
+    const h = await createHost({
+      curateConfig: { idleTidyEnabled: true, reminderThresholdTokens: 8_000, fallbackThresholdTokens: 80_000 },
+      responses: () => [
+        fauxAssistantMessage("root answer"),
+        fauxAssistantMessage("branch A answer"),
+        fauxAssistantMessage("branch A after reminder"),
+        fauxAssistantMessage("branch B answer"),
+        fauxAssistantMessage("branch B after reminder"),
+      ],
+    });
+    try {
+      await h.session.prompt("root short", { source: "rpc" });
+      await h.session.waitForIdle();
+      const rootLeaf = h.sessionManager.getLeafId()!;
+
+      // Branch A triggers soft reminder & schedules idle timer
+      await h.session.prompt("branch A medium ".repeat(4_500), { source: "rpc" });
+      await h.session.waitForIdle();
+      const timerCountBeforeNav = h.timers.length;
+      const remindersA = h.sessionManager.getBranch().filter((e) => e.type === "custom_message" && e.customType === "pi-curate/reminder");
+      expect(remindersA.length).toBe(1);
+
+      // Navigate back to root -> idle timer must be cancelled and sibling branch B must still get its own reminder
+      await h.session.navigateTree(rootLeaf, { summarize: false });
+      expect(h.timers[timerCountBeforeNav - 1]!.cancelled).toBe(true);
+      h.timers[timerCountBeforeNav - 1]!.fire();
+      await h.session.waitForIdle();
+      expect(h.sessionManager.getBranch().filter((e) => e.type === "custom_message" && e.customType === "pi-curate/idle-tidy").length).toBe(0);
+
+      await h.session.prompt("branch B medium ".repeat(4_500), { source: "rpc" });
+      await h.session.waitForIdle();
+      const remindersB = h.sessionManager.getBranch().filter((e) => e.type === "custom_message" && e.customType === "pi-curate/reminder");
+      expect(remindersB.length).toBe(1);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  test("B5/A7: exhausting maintenance on branch A does not skip model curation on sibling branch B", async () => {
+    const h = await createHost({
+      curateConfig: { reminderThresholdTokens: 8_000, fallbackThresholdTokens: 16_000 },
+      responses: () => [
+        fauxAssistantMessage("root ok"),
+        fauxAssistantMessage("A miss 0"),
+        fauxAssistantMessage("A miss 1"),
+        fauxAssistantMessage("A miss 2"),
+        fauxAssistantMessage("A post fallback"),
+        fauxAssistantMessage("B turn 1"),
+        fauxAssistantMessage("B turn 2"),
+        fauxAssistantMessage("B turn 3"),
+        fauxAssistantMessage("B post"),
+      ],
+    });
+    try {
+      await h.session.prompt("root short");
+      const rootLeaf = h.sessionManager.getLeafId()!;
+
+      // Branch A exhausts maintenance attempts (1, 2) -> mechanical fallback
+      await h.session.prompt("heavy A ".repeat(9_000));
+      const maintA = h.sessionManager.getBranch().filter((e) => e.type === "custom_message" && e.customType === "pi-curate/maintenance");
+      expect(maintA.length).toBe(2);
+
+      // Navigate back to root and push sibling branch B over fallback threshold
+      await h.session.navigateTree(rootLeaf, { summarize: false });
+      await h.session.prompt("heavy B ".repeat(9_000));
+      const maintB = h.sessionManager.getBranch().filter((e) => e.type === "custom_message" && e.customType === "pi-curate/maintenance");
+      expect(maintB.length).toBe(2);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  test("B7 & INC1: expired W1 reminder does not suppress W2 reminder; restarted session expires old reminder draftId prompt", async () => {
+    // Part 1: restart expires old reminder submit offer while preserving dedup
+    const sm = SessionManager.inMemory(tmpRoot);
+    const h1 = await createHost({
+      sessionManager: sm,
+      curateConfig: { reminderThresholdTokens: 8_000, fallbackThresholdTokens: 80_000 },
+      responses: () => [fauxAssistantMessage("w1 initial"), fauxAssistantMessage("w1 ok")],
+    });
+    try {
+      await h1.session.prompt("big w1 prompt ".repeat(5_000));
+    } finally {
+      h1.dispose();
+    }
+    let seenAfterRestart = "";
+    const h2 = await createHost({
+      sessionManager: sm,
+      curateConfig: { reminderThresholdTokens: 8_000, fallbackThresholdTokens: 80_000 },
+      responses: () => [
+        (ctx) => {
+          seenAfterRestart = JSON.stringify(ctx.messages);
+          return fauxAssistantMessage("restarted ok");
+        },
+      ],
+    });
+    try {
+      await h2.session.prompt("follow up after restart");
+      // Must not offer the dead draftId for direct submission, and must not emit a second W1 reminder
+      expect(seenAfterRestart).toContain("supplied draftId expired after restart");
+      expect(seenAfterRestart).not.toContain("submit its draftId directly");
+      const reminders = sm.getBranch().filter((e) => e.type === "custom_message" && e.customType === "pi-curate/reminder");
+      expect(reminders.length).toBe(1);
+    } finally {
+      h2.dispose();
+    }
+  });
+
+  test("B9: peer extension compaction in same turn_end suppresses stale maintenance prompt", async () => {
+    let compactedOnce = false;
+    const h = await createHost({
+      curateConfig: { reminderThresholdTokens: 8_000, fallbackThresholdTokens: 16_000 },
+      beforeExt: (pi) => {
+        pi.on("turn_end", (e) => {
+          if (compactedOnce) return undefined;
+          compactedOnce = true;
+          return { entries: [...e.entries, { type: "compaction", summary: "PEER COMPACT", firstKeptEntryId: null }] };
+        });
+      },
+      responses: () => [fauxAssistantMessage("first response"), fauxAssistantMessage("second")],
+    });
+    try {
+      await h.session.prompt("huge prompt ".repeat(10_000));
+      const maint = h.sessionManager.getBranch().filter((e) => e.type === "custom_message" && e.customType === "pi-curate/maintenance");
+      expect(maint.length).toBe(0);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  test("A8: late business toolResult preceded by an external user message still pulls cut back to owning assistant and cleans preview", async () => {
+    let injected = false;
+    let draftId = "";
+    let w2Messages: TranscriptContext["messages"] = [];
+    const h = await createHost({
+      customTools: (pi) => {
+        pi.registerTool({
+          name: "dump",
+          label: "Dump",
+          description: "Returns a business payload",
+          parameters: Type.Object({ tag: Type.String() }),
+          async execute(_id, params) {
+            return { content: [{ type: "text", text: `BUSINESS_PAYLOAD_${params.tag}` }], details: {} };
+          },
+        });
+      },
+      afterExt: (pi) => {
+        pi.on("tool_execution_end", (event, ctx) => {
+          if (!injected && event.toolName === "new_context") {
+            injected = true;
+            (ctx.sessionManager as SessionManager).appendMessage({ role: "user", content: "EXTERNAL_USER_BETWEEN", timestamp: Date.now() });
+          }
+        });
+      },
+      responses: () => [
+        fauxAssistantMessage(
+          [
+            fauxToolCall("new_context", {}, { id: "c-prev" }),
+            fauxToolCall("dump", { tag: "LATE" }, { id: "c-dump" }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        (ctx) => {
+          const allText = JSON.stringify(ctx.messages);
+          draftId = parseDraftId(allText);
+          return fauxAssistantMessage([fauxToolCall("new_context", { draftId, sections: { Task: "roll" } })], { stopReason: "toolUse" });
+        },
+        fauxAssistantMessage("done submitting"),
+        (ctx) => {
+          w2Messages = ctx.messages;
+          return fauxAssistantMessage("w2 done");
+        },
+      ],
+    });
+    try {
+      await h.session.prompt("start mixed batch");
+      const w2Str = JSON.stringify(w2Messages);
+      expect(w2Str).toContain("BUSINESS_PAYLOAD_LATE");
+      expect(w2Str).toContain("EXTERNAL_USER_BETWEEN");
+      expect(w2Str).not.toContain("[pi-curate outline]");
+      // The owning assistant calling dump must be kept before its toolResult
+      const dumpResIdx = w2Messages.findIndex((m) => m.role === "toolResult" && JSON.stringify(m).includes("BUSINESS_PAYLOAD_LATE"));
+      const ownerIdx = w2Messages.findIndex((m) => m.role === "assistant" && JSON.stringify(m).includes("c-dump"));
+      expect(ownerIdx).toBeGreaterThanOrEqual(0);
+      expect(ownerIdx).toBeLessThan(dumpResIdx);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  test("INC2: context_with_system mutating event.messages system sections triggers unpersisted guard and resets calibration to 1.0", async () => {
+    let previewText = "";
+    const extra = "NONPERSISTENT_SYSTEM_MARK ".repeat(2_000);
+    const h = await createHost({
+      beforeExt: (pi) => {
+        pi.on("context_with_system" as any, (e: any) => {
+          const sys = e.messages?.find((m: any) => m.role === "system");
+          if (sys) sys.sections = { ...(sys.sections ?? {}), ephemeral: extra };
+          return { messages: e.messages };
+        });
+      },
+      responses: () => [
+        fauxAssistantMessage("first turn"),
+        fauxAssistantMessage([fauxToolCall("new_context", {})], { stopReason: "toolUse" }),
+        (ctx) => {
+          previewText = lastToolText(ctx);
+          return fauxAssistantMessage("done");
+        },
+      ],
+    });
+    try {
+      await h.session.prompt("hello");
+      await h.session.prompt("preview now");
+      expect(previewText).toContain("[pi-curate outline]");
+      expect(previewText).not.toContain("live scale");
+    } finally {
+      h.dispose();
+    }
   });
 });
