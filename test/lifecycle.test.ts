@@ -395,4 +395,46 @@ describe("pi-curate v2 lifecycle & BL3A regression coverage", () => {
       session.dispose();
     }
   });
+
+  test("regression PY31-B6: if initial mechanical fallback after 2 missed attempts has no safe cut, a later turn with droppable history recovers automatically without repeating maintenance prompts", async () => {
+    const { session, sessionManager } = await createLifecycleHost({
+      contextWindow: 150_000,
+      keepRecentTokens: 10_000,
+      curateConfig: {
+        reminderThresholdTokens: 8_000,
+        fallbackThresholdTokens: 16_000,
+        minReclaimTokens: 0,
+      },
+      responses: (s) => [
+        // Turn 1: single ~17K user prompt crosses fallback (16K), but keepRecentTokens=10K keeps entry 0 so no safe cut exists yet
+        record(s, fauxAssistantMessage("Ignore attempt 0.")),
+        record(s, fauxAssistantMessage("Ignore attempt 1.")),
+        record(s, fauxAssistantMessage("Ignore attempt 2.")),
+        // Turn 2: ~11K turn creates a safe cut dropping Turn 1 while keeping W2 tail under fallback=16K
+        record(s, fauxAssistantMessage(`Reply 2 ${"a".repeat(22_000)}`)),
+        record(s, fauxAssistantMessage("Recovered cleanly in W2.")),
+      ],
+    });
+
+    try {
+      await session.prompt(`Huge initial payload ${"z".repeat(66_000)}`);
+      await session.waitForIdle();
+      const afterT1 = sessionManager.getBranch();
+      expect(afterT1.filter((e) => e.type === "custom_message" && e.customType === "pi-curate/maintenance")).toHaveLength(2);
+      expect(afterT1.some((e) => e.type === "compaction")).toBe(false);
+
+      await session.prompt(`Step 2 ${"y".repeat(22_000)}`);
+      await session.waitForIdle();
+      const afterT2 = sessionManager.getBranch();
+      expect(afterT2.filter((e) => e.type === "custom_message" && e.customType === "pi-curate/maintenance")).toHaveLength(2);
+      const comp = afterT2.find((e) => e.type === "compaction");
+      expect(comp).toBeDefined();
+      if (comp && comp.type === "compaction") {
+        expect((comp.details as any)?.curated).toBe(false);
+        expect((comp.details as any)?.reason).toBe("fallback");
+      }
+    } finally {
+      session.dispose();
+    }
+  });
 });

@@ -1179,7 +1179,16 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       if (zone === "normal") return undefined;
 
       if (zone === "fallback") {
-        if (maintenanceExhaustedForWindow === win) return undefined;
+        if (maintenanceExhaustedForWindow === win) {
+          if (!event.entries.some((e) => e.type === "compaction")) {
+            const continueText = idleTidy.activeRequest !== null ? TIDY_CONTINUE : FALLBACK_CONTINUE;
+            const fallbackEntries = buildMechanicalFallbackBoundary(ctx, continueText, event.entries);
+            if (fallbackEntries) {
+              return { entries: [...event.entries, ...fallbackEntries], continue: true };
+            }
+          }
+          return undefined;
+        }
         const created = createLockedDraft(ctx, "maintenance", "fallback", 0);
         if (!created.ok) return undefined;
         maintenance = { kind: "requested", attempt: 1, window: win, draftId: created.draft.draftId };
