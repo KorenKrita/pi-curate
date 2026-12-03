@@ -47,6 +47,8 @@ export interface ToolCallMeta {
   summary: string;
   /** True when summary came from an explicit description field (e.g. codemode.description). */
   isExplicitDesc: boolean;
+  /** Full untruncated description/command/path text for history search matching. */
+  fullSearchText?: string;
   argsJson: string;
   skillPaths: string[];
 }
@@ -112,28 +114,32 @@ function isSkillPath(p: string): boolean {
 export function summarizeToolCall(
   toolName: string,
   args: unknown,
-): { summary: string; isExplicitDesc: boolean; skillPaths: string[] } {
+): { summary: string; isExplicitDesc: boolean; skillPaths: string[]; fullSearchText?: string } {
   const rec = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
   const skillPaths: string[] = [];
 
   if (toolName === "codemode") {
     const desc = typeof rec["description"] === "string" ? rec["description"].trim() : "";
-    if (desc) return { summary: firstLine(desc, 110), isExplicitDesc: true, skillPaths };
+    if (desc) return { summary: firstLine(desc, 110), isExplicitDesc: true, skillPaths, fullSearchText: desc };
     const code = typeof rec["code"] === "string" ? rec["code"] : "";
     return { summary: firstLine(code, 110) || "codemode", isExplicitDesc: false, skillPaths };
   }
   if (toolName === "bash" || toolName === "bash_bg") {
-    const cmd = typeof rec["command"] === "string" ? firstLine(rec["command"], 110) : "";
-    return { summary: cmd || toolName, isExplicitDesc: Boolean(cmd), skillPaths };
+    const rawCmd = typeof rec["command"] === "string" ? rec["command"].trim() : "";
+    const cmd = rawCmd ? firstLine(rawCmd, 110) : "";
+    return { summary: cmd || toolName, isExplicitDesc: Boolean(cmd), skillPaths, fullSearchText: rawCmd || undefined };
   }
   if (toolName === "read" || toolName === "edit" || toolName === "write") {
     const p = typeof rec["path"] === "string" ? rec["path"].trim() : "";
     if (toolName === "read" && p && isSkillPath(p)) skillPaths.push(shortPath(p));
-    return { summary: p ? shortPath(p) : toolName, isExplicitDesc: Boolean(p), skillPaths };
+    return { summary: p ? shortPath(p) : toolName, isExplicitDesc: Boolean(p), skillPaths, fullSearchText: p || undefined };
   }
   for (const key of ["description", "query", "pattern", "path", "url", "task", "prompt", "name"]) {
     const v = rec[key];
-    if (typeof v === "string" && v.trim()) return { summary: firstLine(v, 110), isExplicitDesc: true, skillPaths };
+    if (typeof v === "string" && v.trim()) {
+      const trimmed = v.trim();
+      return { summary: firstLine(trimmed, 110), isExplicitDesc: true, skillPaths, fullSearchText: trimmed };
+    }
   }
   return { summary: toolName, isExplicitDesc: false, skillPaths };
 }
@@ -177,6 +183,11 @@ export function buildResultToCallMap(
     if (e.type !== "message") continue;
     if (e.message.role === "assistant") {
       if (respectEdits) {
+        // Clear any prior same-ID call before applying this assistant's effective calls so an omitted or replaced
+        // assistant never causes a subsequent toolResult to borrow an older call with the same toolCallId.
+        for (const part of e.message.content) {
+          if (part.type === "toolCall") latestCallById.delete(part.id);
+        }
         const eff = effectiveContextMessages(e, respectEdits);
         if (eff.length === 0) continue; // omitted assistant: never expose its toolCall args
         const content = (eff[0] as { content?: unknown }).content;
@@ -184,13 +195,14 @@ export function buildResultToCallMap(
         for (const part of content) {
           if (!part || typeof part !== "object" || (part as { type?: unknown }).type !== "toolCall") continue;
           const tc = part as { id: string; name: string; arguments: unknown };
-          const { summary, isExplicitDesc, skillPaths } = summarizeToolCall(tc.name, tc.arguments);
+          const { summary, isExplicitDesc, skillPaths, fullSearchText } = summarizeToolCall(tc.name, tc.arguments);
           latestCallById.set(tc.id, {
             toolCallId: tc.id,
             assistantEntryId: e.id,
             toolName: tc.name,
             summary,
             isExplicitDesc,
+            fullSearchText,
             argsJson: fullJson(tc.arguments),
             skillPaths,
           });
@@ -198,13 +210,14 @@ export function buildResultToCallMap(
       } else {
         for (const part of e.message.content) {
           if (part.type !== "toolCall") continue;
-          const { summary, isExplicitDesc, skillPaths } = summarizeToolCall(part.name, part.arguments);
+          const { summary, isExplicitDesc, skillPaths, fullSearchText } = summarizeToolCall(part.name, part.arguments);
           latestCallById.set(part.id, {
             toolCallId: part.id,
             assistantEntryId: e.id,
             toolName: part.name,
             summary,
             isExplicitDesc,
+            fullSearchText,
             argsJson: fullJson(part.arguments),
             skillPaths,
           });
@@ -340,7 +353,9 @@ function toItem(
             timestamp: e.timestamp,
             text,
             label,
-            metaSearchText: !omitted && desc ? `${m.toolName} ${desc} ${skillPaths.join(" ")}`.trim() : undefined,
+            metaSearchText: !omitted && (desc || meta?.fullSearchText)
+              ? `${m.toolName} ${desc} ${meta?.fullSearchText ?? ""} ${skillPaths.join(" ")}`.trim()
+              : undefined,
             toolCallId: m.toolCallId,
             toolName: m.toolName,
             callEntryId: meta?.assistantEntryId,
@@ -372,8 +387,17 @@ function toItem(
     case "custom_message": {
       const piKind = getPiMessageKind(e);
       if (PROTOCOL_CUSTOM_TYPES.has(e.customType) || piKind === "protocol" || piKind === "rollover") return null;
-      const text = contentText(e.content as string | readonly { type: string; text?: string }[]);
-      const images = omitted ? [] : extractImages(e.content);
+      let rawContent = e.content as string | readonly { type: string; text?: string }[];
+      let text = contentText(rawContent);
+      let images = omitted ? [] : extractImages(rawContent);
+      if (!omitted && !text.trim() && images.length === 0) {
+        const edit = edits.get(e.id);
+        if (edit && edit.content !== undefined) {
+          rawContent = edit.content as string | readonly { type: string; text?: string }[];
+          text = contentText(rawContent);
+          images = extractImages(rawContent);
+        }
+      }
       if (!text.trim() && images.length === 0) return null;
       return {
         id: e.id,
@@ -423,8 +447,26 @@ export interface SearchResult {
   truncated: boolean;
 }
 
+function normalizePositiveLimit(value: number | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (!Number.isFinite(value) || Math.floor(value) < 1) {
+    throw new Error("history: limit must be an integer >= 1.");
+  }
+  return Math.floor(value);
+}
+
+function normalizeNonNegativeOffset(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) return 0;
+  return Math.max(0, Math.floor(value));
+}
+
+export function normalizeReadStart(text: string, offset: number): number {
+  const raw = Number.isFinite(offset) ? Math.floor(offset) : 0;
+  return cutAt(text, Math.min(Math.max(0, raw), text.length));
+}
+
 export function searchHistory(items: readonly HistoryItem[], opts: SearchOptions): SearchResult {
-  const limit = opts.limit ?? 20;
+  const limit = normalizePositiveLimit(opts.limit, 20);
   const snip = opts.snippetChars ?? 240;
   const queries = typeof opts.query === "string" ? [opts.query] : opts.query;
   if (queries.length === 0 || queries.some((q) => q.length === 0)) {
@@ -448,7 +490,7 @@ export function searchHistory(items: readonly HistoryItem[], opts: SearchOptions
   }
   if (opts.from === "newest") for (const g of groups) g.reverse();
   const ranked = groups.flat();
-  const offset = Math.max(0, opts.offset ?? 0);
+  const offset = normalizeNonNegativeOffset(opts.offset);
   const hits = ranked.slice(offset, offset + limit).map((it): SearchHit => {
     pattern.lastIndex = 0;
     const firstBody = pattern.exec(it.text);
@@ -493,12 +535,14 @@ export interface ReadResult {
 }
 
 export function readHistory(items: readonly HistoryItem[], id: string, context = 1): ReadResult | null {
-  const i = items.findIndex((it) => it.id === id);
+  const visible = items.filter((it) => !it.omitted);
+  const i = visible.findIndex((it) => it.id === id);
   if (i < 0) return null;
+  const ctxCount = Math.max(0, Math.floor(Number.isFinite(context) ? context : 1));
   return {
-    target: items[i]!,
-    before: items.slice(Math.max(0, i - context), i),
-    after: items.slice(i + 1, i + 1 + context),
+    target: visible[i]!,
+    before: visible.slice(Math.max(0, i - ctxCount), i),
+    after: visible.slice(i + 1, i + 1 + ctxCount),
   };
 }
 
@@ -510,8 +554,8 @@ export function listHistory(
   const visible = items.filter((it) => !it.omitted);
   const filtered = opts.window === undefined ? visible : visible.filter((it) => it.window === opts.window);
   if (from === "newest") filtered.reverse();
-  const offset = Math.max(0, opts.offset ?? 0);
-  const limit = opts.limit ?? 50;
+  const offset = normalizeNonNegativeOffset(opts.offset);
+  const limit = normalizePositiveLimit(opts.limit, 50);
   return { items: filtered.slice(offset, offset + limit), total: filtered.length, offset, from };
 }
 
@@ -522,7 +566,7 @@ function clip(s: string, max: number): string {
 }
 
 export function renderSearch(r: SearchResult, opts: SearchOptions): string {
-  const off = opts.offset ?? 0;
+  const off = normalizeNonNegativeOffset(opts.offset);
   const head = `history search ${JSON.stringify(opts.query)}${opts.window !== undefined ? ` window #${opts.window}` : ""}: ${r.hits.length} hit${r.hits.length === 1 ? "" : "s"}${off ? ` (from #${off + 1})` : ""} in ${r.scanned} entries (${opts.from ?? "oldest"} first)${r.truncated ? ` — more hits: repeat with offset: ${off + r.hits.length}` : ""}`;
   if (r.hits.length === 0) return `${head}. No literal matches (case-insensitive, not regex/fuzzy). Try fewer words, an OR array, or omit window.`;
   const lines = r.hits.map(
@@ -534,7 +578,7 @@ export function renderSearch(r: SearchResult, opts: SearchOptions): string {
 export function renderRead(r: ReadResult, page: { offset: number; maxChars: number }): string {
   const parts: string[] = [];
   const t = r.target.text;
-  const start = cutAt(t, Math.min(Math.max(0, page.offset), t.length));
+  const start = normalizeReadStart(t, page.offset);
   const end = cutAt(t, Math.min(t.length, start + page.maxChars));
   const neighbourBudget = Math.floor(page.maxChars / 4);
   if (start === 0) {

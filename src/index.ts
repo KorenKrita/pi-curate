@@ -37,6 +37,7 @@ import {
   getPiMessageKind,
   indexBranch,
   listHistory,
+  normalizeReadStart,
   readHistory,
   renderList,
   renderRead,
@@ -526,7 +527,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       if (draft.snapshotCutoffId !== null && !context.some((e) => e.id === draft.snapshotCutoffId)) {
         return `draft ${draft.draftId} expired after branch change (snapshot cutoff no longer on active branch)`;
       }
-      const fp = computeCoveredFingerprint(context, draft.snapshotCutoffId, boundaryDrafts);
+      const fp = computeCoveredFingerprint(context, draft.snapshotCutoffId, boundaryDrafts, branchOf(ctx));
       if (fp !== draft.coveredFingerprint) {
         return `draft ${draft.draftId} expired because the covered range changed (e.g. context_edit or branch switch)`;
       }
@@ -713,12 +714,21 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       const branch = branchOf(ctx);
       const context = contextOf(ctx);
       const { keepRecentTokens } = compactionSettings(ctx);
-      const cut = projectCut(context, keepRecentTokens);
-      if (!cut.firstKeptEntryId || cut.firstKeptIndex <= cut.start || !hasDroppableContext(context, cut.start, cut.firstKeptIndex)) {
+      const edits = collectContextEdits(context, boundaryDrafts);
+      const cut = projectCut(context, keepRecentTokens, boundaryDrafts);
+      if (
+        !cut.firstKeptEntryId ||
+        cut.firstKeptIndex <= cut.start ||
+        !hasDroppableContext(context, cut.start, cut.firstKeptIndex, edits)
+      ) {
         return null;
       }
       const inherited = readInheritedState(latestCompactionEntry(context));
-      const edits = collectContextEdits(context, boundaryDrafts);
+      const readableIds = new Set(indexBranch(branch).filter((it) => !it.omitted).map((it) => it.id));
+      const sanitizedItems = inherited.items.map((it) => ({
+        ...it,
+        sources: it.sources.filter((s) => readableIds.has(s)),
+      }));
       const cleanupEdits = buildProtocolCleanupEdits(branch, context, cut.firstKeptIndex, protocolCallKeys, edits);
       return buildBoundaryDrafts(
         ctx,
@@ -729,7 +739,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
           reason: "fallback",
           curated: false,
           sections: inherited.sections,
-          items: inherited.items,
+          items: sanitizedItems,
         },
         continueText,
       );
@@ -803,9 +813,11 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
             return fail(`${err}.`, "Call new_context() to generate a fresh outline.");
           }
           previewedThisRun = true;
+          const totalPages = draft.pages.length;
+          const clampedPage = Math.min(Math.max(1, Number.isFinite(params.page) ? Math.floor(params.page) : 1), totalPages);
           return {
-            content: [{ type: "text" as const, text: renderOutlinePage(draft, params.page, config) }],
-            details: { status: "outline" as const, draftId: draft.draftId, page: params.page, totalPages: draft.pages.length },
+            content: [{ type: "text" as const, text: renderOutlinePage(draft, clampedPage, config) }],
+            details: { status: "outline" as const, draftId: draft.draftId, page: clampedPage, totalPages },
           };
         }
 
@@ -824,6 +836,8 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
             return fail(`${validityErr}.`, "Call new_context() to obtain a fresh outline.");
           }
           const varsLine = queryCodemodeVars(pi);
+          const isFallback = maintenance.kind === "requested";
+          const effectiveReason: RolloverReason = isFallback ? "fallback" : params.userRequested ? "user" : draft.reason;
           const validated = validateAndMaterialize({
             draft,
             submission: {
@@ -835,18 +849,18 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
             },
             config,
             codemodeVarsLine: varsLine,
+            reason: effectiveReason,
           });
           if (!validated.ok) {
             return fail(validated.errors.join("\n"));
           }
 
           draft.consumed = true;
-          const isFallback = maintenance.kind === "requested";
           scheduled = {
             draft,
             sections: validated.sections,
             items: validated.items,
-            reason: isFallback ? "fallback" : params.userRequested ? "user" : draft.reason,
+            reason: effectiveReason,
             curated: true,
             protocolCallKeys: effectiveProtocolCallKeys(branchOf(ctx)),
             scheduledAtLeafId: ctx.sessionManager.getLeafId(),
@@ -922,8 +936,16 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         }
         const items = indexBranch(branchOf(ctx));
         if (params.list) {
-          const r = listHistory(items, { window: params.window, limit: params.limit, offset: params.offset, from: params.from });
-          return { content: [{ type: "text" as const, text: renderList(r, params.window) }], details: { total: r.total } };
+          try {
+            const r = listHistory(items, { window: params.window, limit: params.limit, offset: params.offset, from: params.from });
+            return { content: [{ type: "text" as const, text: renderList(r, params.window) }], details: { total: r.total } };
+          } catch (err) {
+            return {
+              content: [{ type: "text" as const, text: err instanceof Error ? err.message : String(err) }],
+              details: {},
+              isError: true,
+            };
+          }
         }
         if (params.id !== undefined) {
           const r = readHistory(items, params.id, params.context ?? 1);
@@ -940,31 +962,41 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
             };
           }
           const offset = params.offset ?? 0;
+          const start = normalizeReadStart(r.target.text, offset);
           const text = renderRead(r, { offset, maxChars: config.historyReadMaxChars });
           const content: Array<
             { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
           > = [{ type: "text", text }];
-          if (offset === 0 && r.target.images && r.target.images.length > 0) {
-            for (const img of r.target.images) {
+          const attachImages = start === 0 && Boolean(r.target.images && r.target.images.length > 0);
+          if (attachImages) {
+            for (const img of r.target.images!) {
               content.push({ type: "image", data: img.data, mimeType: img.mimeType });
             }
           }
           return {
             content,
-            details: { id: params.id, imageCount: offset === 0 ? (r.target.images?.length ?? 0) : 0 },
+            details: { id: params.id, imageCount: attachImages ? (r.target.images?.length ?? 0) : 0 },
           };
         }
-        const r = searchHistory(items, {
-          query: params.query!,
-          window: params.window,
-          limit: params.limit,
-          offset: params.offset,
-          from: params.from,
-        });
-        return {
-          content: [{ type: "text" as const, text: renderSearch(r, { query: params.query!, window: params.window, offset: params.offset, from: params.from }) }],
-          details: { hits: r.hits.length },
-        };
+        try {
+          const r = searchHistory(items, {
+            query: params.query!,
+            window: params.window,
+            limit: params.limit,
+            offset: params.offset,
+            from: params.from,
+          });
+          return {
+            content: [{ type: "text" as const, text: renderSearch(r, { query: params.query!, window: params.window, offset: params.offset, from: params.from }) }],
+            details: { hits: r.hits.length },
+          };
+        } catch (err) {
+          return {
+            content: [{ type: "text" as const, text: err instanceof Error ? err.message : String(err) }],
+            details: {},
+            isError: true,
+          };
+        }
       },
     });
 
@@ -1113,7 +1145,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         const fpMatches =
           (lastComp?.id ?? null) === pending.draft.lastCompactionId &&
           cutStillOnBranch &&
-          computeCoveredFingerprint(context, pending.draft.snapshotCutoffId, event.entries) === pending.draft.coveredFingerprint;
+          computeCoveredFingerprint(context, pending.draft.snapshotCutoffId, event.entries, branchOf(ctx)) === pending.draft.coveredFingerprint;
 
         if (fpMatches) {
           const { firstKeptEntryId, cleanupEdits } = resolveDynamicCut(
@@ -1272,7 +1304,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       const fpStillValid =
         (lastComp?.id ?? null) === pending.draft.lastCompactionId &&
         cutStillOnBranch &&
-        computeCoveredFingerprint(context, pending.draft.snapshotCutoffId, event.entries) === pending.draft.coveredFingerprint;
+        computeCoveredFingerprint(context, pending.draft.snapshotCutoffId, event.entries, branchOf(ctx)) === pending.draft.coveredFingerprint;
 
       if (!fpStillValid) {
         syncBusy();

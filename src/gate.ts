@@ -191,7 +191,6 @@ export function computeSameModelCalibration(params: {
 }): { factor: number; calibrated: boolean } {
   const { context, activeProvider, activeModelId, systemOverheadTokens, hasUnpersistedSystemAugment } = params;
   if (!activeProvider || !activeModelId || hasUnpersistedSystemAugment) return { factor: 1, calibrated: false };
-  const edits = collectContextEdits(context);
 
   // Find latest assistant entry in active context matching the current provider+model with non-zero usage.
   let anchorIdx = -1;
@@ -216,6 +215,9 @@ export function computeSameModelCalibration(params: {
     }
   }
   if (anchorIdx < 0 || realTotal <= 0) return { factor: 1, calibrated: false };
+
+  // Apply only context_edits that existed at or before the sampled assistant turn so later edits cannot skew the ratio.
+  const edits = collectContextEdits(context.slice(0, anchorIdx + 1));
 
   // Check whether system prompt + tool schema overhead is present in context or passed explicitly.
   let hasSystemInContext = false;
@@ -293,7 +295,11 @@ export interface CutProjection {
 }
 
 /** Elastic topic-boundary cut — used for mechanical fallback when model curation did not complete. */
-export function projectCut(context: readonly SessionEntry[], keepRecentTokens: number): CutProjection {
+export function projectCut(
+  context: readonly SessionEntry[],
+  keepRecentTokens: number,
+  boundaryDrafts: readonly SessionBoundaryDraft[] = [],
+): CutProjection {
   const start = windowStartIndex(context);
   if (start >= context.length) return { firstKeptEntryId: null, firstKeptIndex: start, start };
   const entries = context as SessionEntry[];
@@ -301,7 +307,7 @@ export function projectCut(context: readonly SessionEntry[], keepRecentTokens: n
   let idx = cut.firstKeptEntryIndex;
 
   if (keepRecentTokens > 0 && idx > start && idx < entries.length) {
-    const edits = collectContextEdits(entries);
+    const edits = collectContextEdits(entries, boundaryDrafts);
     const firstDroppableIdx = firstEffectiveIndexAtOrAfter(entries, start, edits);
     const cutOmitted = edits.get(entries[idx]!.id) === null;
     const effectiveIdx = firstEffectiveIndexAtOrAfter(entries, idx, edits);

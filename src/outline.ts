@@ -18,6 +18,7 @@ import {
   effectiveContextMessages,
   entriesThroughCutoff,
   estimateTextTokens,
+  truncateToTokenBudget,
   windowStartIndex,
 } from "./gate.ts";
 import {
@@ -26,6 +27,7 @@ import {
   extractCodemodeFactsSummary,
   extractImages,
   HISTORY_TOOL_NAME,
+  indexBranch,
   NEW_CONTEXT_TOOL_NAME,
   pickToolResultDescription,
   type ToolCallMeta,
@@ -102,9 +104,12 @@ export function computeCoveredFingerprint(
   context: readonly SessionEntry[],
   snapshotCutoffId: string | null,
   boundaryDrafts: readonly SessionBoundaryDraft[] = [],
+  branch?: readonly SessionEntry[],
 ): string {
-  const edits = collectContextEdits(context, boundaryDrafts);
+  const fullBranch = branch ?? context;
+  const edits = collectContextEdits(fullBranch, boundaryDrafts);
   const covered = entriesThroughCutoff(context, snapshotCutoffId);
+  const coveredIds = new Set(covered.map((e) => e.id));
   const lastComp = latestCompactionEntry(context);
   const hash = createHash("sha256");
   hash.update(lastComp?.id ?? "<none>");
@@ -123,6 +128,34 @@ export function computeCoveredFingerprint(
       hash.update("RAW");
     }
     hash.update("\n");
+  }
+  // Include edit state of out-of-window assistant owners referenced by in-window toolResults
+  // (e.g. when a prior compaction cut directly onto a toolResult whose calling assistant lies earlier on the branch).
+  if (fullBranch.length > 0 && covered.some((e) => e.type === "message" && e.message.role === "toolResult")) {
+    const rawMap = buildResultToCallMap(fullBranch);
+    const effMap = buildResultToCallMap(fullBranch, edits);
+    const externalOwnerIds: string[] = [];
+    const seenExt = new Set<string>();
+    for (const e of covered) {
+      if (e.type !== "message" || e.message.role !== "toolResult") continue;
+      for (const meta of [rawMap.get(e.id), effMap.get(e.id)]) {
+        if (!meta || coveredIds.has(meta.assistantEntryId) || seenExt.has(meta.assistantEntryId)) continue;
+        seenExt.add(meta.assistantEntryId);
+        externalOwnerIds.push(meta.assistantEntryId);
+      }
+    }
+    for (const ownerId of externalOwnerIds) {
+      hash.update("EXT|");
+      hash.update(ownerId);
+      hash.update("|");
+      if (edits.has(ownerId)) {
+        const rep = edits.get(ownerId);
+        hash.update(rep == null ? "OMIT" : `EDIT:${JSON.stringify(rep.content)}`);
+      } else {
+        hash.update("RAW");
+      }
+      hash.update("\n");
+    }
   }
   return hash.digest("hex").slice(0, 16);
 }
@@ -147,13 +180,15 @@ function buildOutlineData(
   excludedEntryIds: ReadonlySet<string>,
   excludedCallKeys: ReadonlySet<string>,
 ): { inheritedSections: HandoffSection[]; items: OutlineEntry[] } {
-  const edits = collectContextEdits(context);
+  const edits = collectContextEdits(branch);
   const latestComp = latestCompactionEntry(context);
   const inherited = readInheritedState(latestComp);
+  const readableIds = new Set(indexBranch(branch).filter((it) => !it.omitted).map((it) => it.id));
   const items: OutlineEntry[] = [];
 
   for (const it of inherited.items) {
     const detTokens = estimateTextTokens(`${it.label}\n${it.body}`);
+    const validSources = dedupeOrder(it.sources.filter((s) => readableIds.has(s)));
     items.push({
       id: it.id,
       section: "inherited_item",
@@ -164,7 +199,7 @@ function buildOutlineData(
       displayTokens: Math.round(detTokens * calibrationFactor),
       verbatimBody: it.body,
       rewriteOnly: detTokens > config.maxKeepItemTokens,
-      rawSources: [...it.sources],
+      rawSources: validSources,
       inheritedItem: it,
       imageCount: it.imageCount,
     });
@@ -236,11 +271,12 @@ function buildOutlineData(
         const callKey = meta ? `${meta.assistantEntryId}:${meta.toolCallId}` : null;
         if (callKey) pairedCallKeys.add(callKey);
         const resultText = contentText(tr.content);
+        const isConsumedReceipt = edits.has(e.id) && resultText.trim() === CONSUMED_RECEIPT_TEXT;
         if (
           tr.toolName === HISTORY_TOOL_NAME ||
           tr.toolName === NEW_CONTEXT_TOOL_NAME ||
           (callKey !== null && excludedCallKeys.has(callKey)) ||
-          resultText.trim() === CONSUMED_RECEIPT_TEXT
+          isConsumedReceipt
         ) {
           continue;
         }
@@ -353,38 +389,180 @@ function buildOutlineData(
   return { inheritedSections: inherited.sections, items };
 }
 
-function formatSectionRow(s: HandoffSection): string {
+function formatSectionRow(s: HandoffSection, maxRowTokens?: number): string {
   const preview = firstLine(s.body, 85);
-  return `- [sec:${s.name}] (section w#${s.window}, ~${s.tokens}t) ${preview}`;
+  const raw = `- [sec:${s.name}] (section w#${s.window}, ~${s.tokens}t) ${preview}`;
+  if (maxRowTokens === undefined || estimateTextTokens(raw) <= maxRowTokens) return raw;
+  return truncateToTokenBudget(raw, Math.max(8, maxRowTokens), "…");
 }
 
-function formatEntryRow(it: OutlineEntry): string {
+function formatEntryRow(it: OutlineEntry, maxRowTokens?: number): string {
   const flags: string[] = [];
   if (it.skillPaths && it.skillPaths.length > 0) flags.push(`[skill: ${it.skillPaths.join(", ")}]`);
   if (it.imageCount && it.imageCount > 0) flags.push(`[${it.imageCount} image${it.imageCount === 1 ? "" : "s"}]`);
   if (it.rewriteOnly) flags.push("[rewrite only]");
   const flagStr = flags.length > 0 ? ` ${flags.join(" ")}` : "";
-  return `- [${it.id}] (${it.displayKind}, ~${it.displayTokens}t)${flagStr} ${it.label}`;
+  const raw = `- [${it.id}] (${it.displayKind}, ~${it.displayTokens}t)${flagStr} ${it.label}`;
+  if (maxRowTokens === undefined || estimateTextTokens(raw) <= maxRowTokens) return raw;
+
+  // Prefer keeping the selector [id] intact while truncating verbose skillPaths/label first.
+  const prefix = `- [${it.id}] (${it.displayKind}, ~${it.displayTokens}t)`;
+  const compactFlags: string[] = [];
+  if (it.skillPaths && it.skillPaths.length > 0) {
+    compactFlags.push(`[skill: ${truncateToTokenBudget(it.skillPaths.join(", "), 24, "…")}]`);
+  }
+  if (it.imageCount && it.imageCount > 0) compactFlags.push(`[${it.imageCount} image${it.imageCount === 1 ? "" : "s"}]`);
+  if (it.rewriteOnly) compactFlags.push("[rewrite only]");
+  const base = compactFlags.length > 0 ? `${prefix} ${compactFlags.join(" ")}` : prefix;
+  const baseTok = estimateTextTokens(base);
+  if (baseTok + 6 <= maxRowTokens) {
+    const labelBudget = Math.max(4, maxRowTokens - baseTok - 2);
+    const trimmedLabel = truncateToTokenBudget(it.label, labelBudget, "…");
+    const candidate = `${base} ${trimmedLabel}`;
+    if (estimateTextTokens(candidate) <= maxRowTokens) return candidate;
+  }
+  return truncateToTokenBudget(raw, Math.max(8, maxRowTokens), "…");
 }
 
-function paginateRows(rows: readonly OutlineRow[], maxOutlineTokens: number): OutlineRow[][] {
-  const lineBudget = Math.max(256, maxOutlineTokens - 280);
+interface OutlineRenderMeta {
+  draftId: string;
+  origin: DraftOrigin;
+  window: number;
+  totalCount: number;
+  calibrationFactor: number;
+  calibrated: boolean;
+}
+
+function renderOutlinePageRows(
+  meta: OutlineRenderMeta,
+  clamped: number,
+  totalPages: number,
+  rows: readonly OutlineRow[],
+  config: CurateConfig,
+  enforceBudget: boolean,
+): string {
+  const compact = config.maxOutlineTokens < 900;
+  const secRows = rows.filter((r): r is Extract<OutlineRow, { kind: "inherited_section" }> => r.kind === "inherited_section");
+  const inhItems = rows.filter(
+    (r): r is Extract<OutlineRow, { kind: "entry" }> => r.kind === "entry" && r.entry.section === "inherited_item",
+  );
+  const curItems = rows.filter(
+    (r): r is Extract<OutlineRow, { kind: "entry" }> => r.kind === "entry" && r.entry.section === "current",
+  );
+
+  const calNote = meta.calibrated ? ` · live scale ${meta.calibrationFactor.toFixed(2)}x` : "";
+  const lines: string[] = compact
+    ? [
+        `[pi-curate outline] draftId=${meta.draftId} · window #${meta.window} → #${meta.window + 1} · page ${clamped}/${totalPages} (${meta.totalCount} items${calNote})`,
+        `Limits: total <= ${config.maxHandoffTokens}t; sections <= ${config.maxSectionsTokens}t (${config.maxSectionTokens}t/sec, max ${config.maxSections}); keep <= ${config.maxKeepItemTokens}t; rewrite <= ${config.maxRewriteItemTokens}t. Submit draft "${meta.draftId}" via standalone new_context.`,
+      ]
+    : [
+        `[pi-curate outline] draftId=${meta.draftId} · window #${meta.window} → #${meta.window + 1} · page ${clamped}/${totalPages} (${meta.totalCount} items${calNote})`,
+        `Limits (total handoff <= ${config.maxHandoffTokens}t): Summary sections <= ${config.maxSectionsTokens}t total (${config.maxSectionTokens}t/section, max ${config.maxSections} sections); keep <= ${config.maxKeepItemTokens}t each; rewrite <= ${config.maxRewriteItemTokens}t each.`,
+        `Use sections (${CANONICAL_SECTIONS.join(", ")}; custom names allowed) for current goal, decisions, verified state (including running background job IDs from jobs() if any), and unfinished user requests; if nothing is pending, state "Task complete; nothing pending" in State and omit Next. Use keep/items for exact wording, constraints, errors, or condensed results. Only listed sections/items survive; omit superseded steps and do not invent a next task.`,
+        `To submit draft "${meta.draftId}", call new_context in a standalone call (or standalone codemode cell) with draftId and keepSections/sections/keep/items.`,
+      ];
+
+  if (totalPages > 1) {
+    if (meta.origin === "maintenance" || meta.origin === "idle_tidy") {
+      lines.push(
+        compact
+          ? `Pagination: ${totalPages} pages. Do not paginate; cite only IDs on this page.`
+          : `Pagination: ${meta.totalCount} items across ${totalPages} pages. Do not paginate during ${meta.origin === "maintenance" ? "forced maintenance" : "idle tidy"}; cite only IDs shown on this page.`,
+      );
+    } else if (compact) {
+      lines.push(
+        `Pagination: ${totalPages} pages (oldest-first; latest on page ${totalPages}). Open via new_context({ draftId: "${meta.draftId}", page: ${totalPages} }).`,
+      );
+    } else {
+      const middleHint =
+        totalPages === 3
+          ? " Page 2 holds older entries—open it only if you need an ID from it."
+          : totalPages > 3
+            ? ` Pages 2–${totalPages - 1} hold older entries—open them only if you need an ID from them.`
+            : "";
+      lines.push(
+        `Pagination: ${meta.totalCount} items across ${totalPages} pages (oldest-first: inherited material and older entries start on page 1; latest work is on page ${totalPages}).${middleHint} Inspect page ${totalPages} via new_context({ draftId: "${meta.draftId}", page: ${totalPages} }) before submitting.`,
+      );
+    }
+  }
+
+  const entryRows = rows.filter((r): r is Extract<OutlineRow, { kind: "entry" }> => r.kind === "entry");
+  const flagHints: string[] = [];
+  if (entryRows.some((r) => (r.entry.skillPaths?.length ?? 0) > 0)) {
+    flagHints.push(
+      compact
+        ? "[skill: path] record in Refs"
+        : "[skill: path] skill file was read—record the path in Refs and re-read after rollover instead of keeping full text",
+    );
+  }
+  if (entryRows.some((r) => (r.entry.imageCount ?? 0) > 0)) {
+    flagHints.push(compact ? "[N images] via history({ id })" : "[N images] originals stay reachable via history({ id })");
+  }
+  if (entryRows.some((r) => r.entry.rewriteOnly)) {
+    flagHints.push(compact ? "[rewrite only] condense via items[]" : "[rewrite only] too large for keep; condense via items[]");
+  }
+  if (flagHints.length > 0) {
+    lines.push(`Flags: ${flagHints.join(" | ")}.`);
+  }
+
+  const secHeading = compact
+    ? "### Zone 1 — Inherited sections"
+    : "### Zone 1 — Inherited Handoff Summary sections (pass bare names like \"Task\" in keepSections or rewrite in sections; unlisted sections are dropped)";
+  const inhHeading = compact
+    ? "### Zone 2 — Inherited evidence"
+    : "### Zone 2 — Inherited Curated Evidence items (carry with keep or cite in items[].sources; unlisted items are dropped)";
+  const curHeading = compact ? "### Current window entries" : "### Current window entries leaving the window";
+
+  const zoneHeadingTokens =
+    (secRows.length > 0 ? estimateTextTokens(secHeading) + 2 : 0) +
+    (inhItems.length > 0 ? estimateTextTokens(inhHeading) + 2 : 0) +
+    (curItems.length > 0 ? estimateTextTokens(curHeading) + 2 : 0);
+  const headerTokens = estimateTextTokens(lines.join("\n")) + zoneHeadingTokens + 4;
+  const maxSingleRowTokens = enforceBudget ? Math.max(16, config.maxOutlineTokens - headerTokens) : undefined;
+
+  if (secRows.length > 0) {
+    lines.push("", secHeading);
+    for (const r of secRows) lines.push(formatSectionRow(r.section, maxSingleRowTokens));
+  }
+  if (inhItems.length > 0) {
+    lines.push("", inhHeading);
+    for (const r of inhItems) lines.push(formatEntryRow(r.entry, maxSingleRowTokens));
+  }
+  if (curItems.length > 0) {
+    lines.push("", curHeading);
+    for (const r of curItems) lines.push(formatEntryRow(r.entry, maxSingleRowTokens));
+  }
+  if (rows.length === 0) {
+    lines.push("", "(No items on this page.)");
+  }
+  const rendered = lines.join("\n");
+  if (!enforceBudget || estimateTextTokens(rendered) <= config.maxOutlineTokens) return rendered;
+  return truncateToTokenBudget(rendered, config.maxOutlineTokens, "…");
+}
+
+function paginateRows(rows: readonly OutlineRow[], meta: OutlineRenderMeta, config: CurateConfig): OutlineRow[][] {
+  if (rows.length === 0) return [[]];
   const pages: OutlineRow[][] = [];
+  // Conservative placeholder page count so actual rendered page numbers are always <= this token width.
+  const estTotalPages = Math.max(99, rows.length);
   let current: OutlineRow[] = [];
-  let used = 0;
 
   for (const row of rows) {
-    const line = row.kind === "inherited_section" ? formatSectionRow(row.section) : formatEntryRow(row.entry);
-    const cost = estimateTextTokens(line) + 2;
-    if (current.length > 0 && used + cost > lineBudget) {
-      pages.push(current);
-      current = [];
-      used = 0;
+    if (current.length === 0) {
+      current.push(row);
+      continue;
     }
-    current.push(row);
-    used += cost;
+    const candidate = [...current, row];
+    const probe = renderOutlinePageRows(meta, estTotalPages, estTotalPages, candidate, config, false);
+    if (estimateTextTokens(probe) > config.maxOutlineTokens) {
+      pages.push(current);
+      current = [row];
+    } else {
+      current = candidate;
+    }
   }
-  if (current.length > 0 || pages.length === 0) pages.push(current);
+  if (current.length > 0) pages.push(current);
   return pages;
 }
 
@@ -419,21 +597,33 @@ export function buildOutlineDraft(params: {
   const byId = new Map<string, OutlineEntry>();
   for (const it of items) byId.set(it.id, it);
 
+  const draftId = `d-${randomBytes(4).toString("hex")}`;
   const rows: OutlineRow[] = [
     ...inheritedSections.map((section): OutlineRow => ({ kind: "inherited_section", section })),
     ...items.map((entry): OutlineRow => ({ kind: "entry", entry })),
   ];
-  const pages = paginateRows(rows, params.config.maxOutlineTokens);
+  const pages = paginateRows(
+    rows,
+    {
+      draftId,
+      origin: params.origin,
+      window: params.window,
+      totalCount: inheritedSections.length + items.length,
+      calibrationFactor: factor,
+      calibrated: Boolean(params.calibrated),
+    },
+    params.config,
+  );
   const lastComp = latestCompactionEntry(params.context);
 
   return {
-    draftId: `d-${randomBytes(4).toString("hex")}`,
+    draftId,
     origin: params.origin,
     sessionId: params.sessionId,
     window: params.window,
     lastCompactionId: lastComp?.id ?? null,
     snapshotCutoffId: params.snapshotCutoffId,
-    coveredFingerprint: computeCoveredFingerprint(params.context, params.snapshotCutoffId),
+    coveredFingerprint: computeCoveredFingerprint(params.context, params.snapshotCutoffId, [], params.branch),
     inheritedSections,
     inheritedSectionByName,
     items,
@@ -448,75 +638,24 @@ export function buildOutlineDraft(params: {
 
 export function renderOutlinePage(draft: OutlineDraft, pageNum: number, config: CurateConfig): string {
   const totalPages = draft.pages.length;
-  const clamped = Math.min(Math.max(1, pageNum), totalPages);
+  const safePage = Number.isFinite(pageNum) ? Math.floor(pageNum) : 1;
+  const clamped = Math.min(Math.max(1, safePage), totalPages);
   const rows = draft.pages[clamped - 1] ?? [];
-
-  const secRows = rows.filter((r): r is Extract<OutlineRow, { kind: "inherited_section" }> => r.kind === "inherited_section");
-  const inhItems = rows.filter(
-    (r): r is Extract<OutlineRow, { kind: "entry" }> => r.kind === "entry" && r.entry.section === "inherited_item",
+  return renderOutlinePageRows(
+    {
+      draftId: draft.draftId,
+      origin: draft.origin,
+      window: draft.window,
+      totalCount: draft.inheritedSections.length + draft.items.length,
+      calibrationFactor: draft.calibrationFactor,
+      calibrated: draft.calibrated,
+    },
+    clamped,
+    totalPages,
+    rows,
+    config,
+    true,
   );
-  const curItems = rows.filter(
-    (r): r is Extract<OutlineRow, { kind: "entry" }> => r.kind === "entry" && r.entry.section === "current",
-  );
-
-  const totalCount = draft.inheritedSections.length + draft.items.length;
-  const calNote = draft.calibrated ? ` · live scale ${draft.calibrationFactor.toFixed(2)}x` : "";
-  const lines: string[] = [
-    `[pi-curate outline] draftId=${draft.draftId} · window #${draft.window} → #${draft.window + 1} · page ${clamped}/${totalPages} (${totalCount} items${calNote})`,
-    `Limits (total handoff <= ${config.maxHandoffTokens}t): Summary sections <= ${config.maxSectionsTokens}t total (${config.maxSectionTokens}t/section, max ${config.maxSections} sections); keep <= ${config.maxKeepItemTokens}t each; rewrite <= ${config.maxRewriteItemTokens}t each.`,
-    `Use sections (${CANONICAL_SECTIONS.join(", ")}; custom names allowed) for current goal, decisions, verified state (including running background job IDs from jobs() if any), and unfinished user requests; if nothing is pending, state "Task complete; nothing pending" in State and omit Next. Use keep/items for exact wording, constraints, errors, or condensed results. Only listed sections/items survive; omit superseded steps and do not invent a next task.`,
-    `To submit draft "${draft.draftId}", call new_context in a standalone call (or standalone codemode cell) with draftId and keepSections/sections/keep/items.`,
-  ];
-
-  if (totalPages > 1) {
-    if (draft.origin === "maintenance" || draft.origin === "idle_tidy") {
-      lines.push(
-        `Pagination: ${totalCount} items across ${totalPages} pages. Do not paginate during ${draft.origin === "maintenance" ? "forced maintenance" : "idle tidy"}; cite only IDs shown on this page.`,
-      );
-    } else {
-      const middleHint =
-        totalPages === 3
-          ? " Page 2 holds older entries—open it only if you need an ID from it."
-          : totalPages > 3
-            ? ` Pages 2–${totalPages - 1} hold older entries—open them only if you need an ID from them.`
-            : "";
-      lines.push(
-        `Pagination: ${totalCount} items across ${totalPages} pages (oldest-first: inherited material and older entries start on page 1; latest work is on page ${totalPages}).${middleHint} Inspect page ${totalPages} via new_context({ draftId: "${draft.draftId}", page: ${totalPages} }) before submitting.`,
-      );
-    }
-  }
-
-  const entryRows = rows.filter((r): r is Extract<OutlineRow, { kind: "entry" }> => r.kind === "entry");
-  const flagHints: string[] = [];
-  if (entryRows.some((r) => (r.entry.skillPaths?.length ?? 0) > 0)) {
-    flagHints.push("[skill: path] skill file was read—record the path in Refs and re-read after rollover instead of keeping full text");
-  }
-  if (entryRows.some((r) => (r.entry.imageCount ?? 0) > 0)) {
-    flagHints.push("[N images] originals stay reachable via history({ id })");
-  }
-  if (entryRows.some((r) => r.entry.rewriteOnly)) {
-    flagHints.push("[rewrite only] too large for keep; condense via items[]");
-  }
-  if (flagHints.length > 0) {
-    lines.push(`Flags: ${flagHints.join(" | ")}.`);
-  }
-
-  if (secRows.length > 0) {
-    lines.push("", "### Zone 1 — Inherited Handoff Summary sections (pass bare names like \"Task\" in keepSections or rewrite in sections; unlisted sections are dropped)");
-    for (const r of secRows) lines.push(formatSectionRow(r.section));
-  }
-  if (inhItems.length > 0) {
-    lines.push("", "### Zone 2 — Inherited Curated Evidence items (carry with keep or cite in items[].sources; unlisted items are dropped)");
-    for (const r of inhItems) lines.push(formatEntryRow(r.entry));
-  }
-  if (curItems.length > 0) {
-    lines.push("", "### Current window entries leaving the window");
-    for (const r of curItems) lines.push(formatEntryRow(r.entry));
-  }
-  if (rows.length === 0) {
-    lines.push("", "(No items on this page.)");
-  }
-  return lines.join("\n");
 }
 
 export interface RewriteItemInput {
@@ -543,8 +682,10 @@ export function validateAndMaterialize(params: {
   submission: SubmissionPayload;
   config: CurateConfig;
   codemodeVarsLine?: string | null;
+  reason?: RolloverReason;
 }): ValidationResult {
   const { draft, submission, config } = params;
+  const effectiveReason = params.reason ?? draft.reason;
   const errors: string[] = [];
   const targetWindow = draft.window + 1;
 
@@ -570,8 +711,15 @@ export function validateAndMaterialize(params: {
       errors.push(`section "${name}" appears in both keepSections and sections; either keep it or overwrite it.`);
       continue;
     }
+    const tokens = estimateTextTokens(`${inherited.name}\n${inherited.body}`);
+    if (tokens > config.maxSectionTokens) {
+      errors.push(
+        `inherited section "${name}" is ~${tokens} tokens (limit ${config.maxSectionTokens}); tighten or rewrite it in sections instead of keepSections.`,
+      );
+      continue;
+    }
     seenSectionNames.add(name);
-    finalSections.push({ ...inherited });
+    finalSections.push({ ...inherited, tokens });
   }
 
   for (const [rawName, rawBody] of Object.entries(writtenSections)) {
@@ -628,7 +776,11 @@ export function validateAndMaterialize(params: {
       continue;
     }
     if (entry.inheritedItem) {
-      finalItems.push({ ...entry.inheritedItem, sources: [...entry.inheritedItem.sources] });
+      if (entry.rawSources.length === 0) {
+        errors.push(`keep id "${id}" has no readable transcript sources on this branch; drop it or rewrite it citing valid outline IDs.`);
+        continue;
+      }
+      finalItems.push({ ...entry.inheritedItem, sources: [...entry.rawSources] });
       usedItemIds.add(entry.inheritedItem.id);
     } else {
       finalItems.push({
@@ -662,6 +814,9 @@ export function validateAndMaterialize(params: {
         itemId = `r${targetWindow}-${seq++}`;
       } while (usedItemIds.has(itemId) || rawEntryIdsInDraft.has(itemId));
     } else {
+      if (itemId.length > 80 || /[\r\n\[\]]/.test(itemId)) {
+        errors.push(`items[${i}].id must be <= 80 chars without brackets or newlines.`);
+      }
       if (itemId.startsWith("sec:")) {
         errors.push(`items[${i}].id "${itemId}" uses reserved section prefix "sec:".`);
       }
@@ -727,7 +882,7 @@ export function validateAndMaterialize(params: {
   const baseSummary = renderHandoffSummary({
     window: targetWindow,
     previousWindow: draft.window,
-    reason: draft.reason,
+    reason: effectiveReason,
     curated: true,
     sections: finalSections,
     items: finalItems,
@@ -753,7 +908,7 @@ export function validateAndMaterialize(params: {
     {
       window: targetWindow,
       previousWindow: draft.window,
-      reason: draft.reason,
+      reason: effectiveReason,
       curated: true,
       sections: finalSections,
       items: finalItems,
