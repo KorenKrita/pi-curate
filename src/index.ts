@@ -71,7 +71,7 @@ export const REMINDER_CUSTOM_TYPE = "pi-curate/reminder";
 export const MAINTENANCE_CUSTOM_TYPE = "pi-curate/maintenance";
 
 const SCHEDULED_CONTINUE =
-  "[pi-curate] New context window started. Resume only unfinished work already requested by the user. If the task is complete and there is no new request, stop.";
+  "[pi-curate] New context window started. Continue from the Handoff Summary above and resume only user-requested work it lists as unfinished. If nothing is pending, stop without tool calls.";
 const FALLBACK_CONTINUE =
   "[pi-curate] New context window started after an automatic fallback rollover. Verify the prior context above and resume only unfinished work already requested by the user; if nothing is pending, stop.";
 const TIDY_CONTINUE =
@@ -90,15 +90,15 @@ const NEW_CONTEXT_PARAMS = Type.Object({
   draftId: Type.Optional(
     Type.String({ description: "Draft ID returned by an outline call; pass with page (to paginate) or curation fields (to submit)." }),
   ),
-  page: Type.Optional(Type.Number({ description: "1-based outline page to view for an active draftId." })),
+  page: Type.Optional(Type.Integer({ minimum: 1, description: "1-based integer outline page to view for an active draftId." })),
   keepSections: Type.Optional(
     Type.Array(Type.String(), {
-      description: "Names of inherited Handoff Summary sections to carry forward verbatim (e.g. ['Task', 'Decisions']).",
+      description: "Inherited section names to carry forward unchanged (bare name without 'sec:', e.g. ['Task', 'Decisions']).",
     }),
   ),
   sections: Type.Optional(
     Type.Record(Type.String(), Type.String(), {
-      description: `Handoff Summary sections written for the next window (canonical: ${CANONICAL_SECTIONS.join(", ")}; empty string omits a section).`,
+      description: `Handoff Summary sections for the next window (canonical: ${CANONICAL_SECTIONS.join(", ")}; custom names allowed). Only sections listed here or in keepSections survive; unlisted inherited sections are dropped. Empty strings are ignored.`,
     }),
   ),
   keep: Type.Optional(
@@ -111,7 +111,7 @@ const NEW_CONTEXT_PARAMS = Type.Object({
       description: "Condensed rewrites of large tool outputs or multi-step explorations, each citing its source outline IDs.",
     }),
   ),
-  userRequested: Type.Optional(Type.Boolean({ description: "Set true only when the user explicitly asked for a fresh context window." })),
+  userRequested: Type.Optional(Type.Boolean({ description: "Set true only when the user explicitly asked for a fresh context window; pass on the first preview call to skip the minimum-reclaim check." })),
 });
 
 const HISTORY_PARAMS = Type.Object({
@@ -119,9 +119,13 @@ const HISTORY_PARAMS = Type.Object({
   id: Type.Optional(Type.String({ description: "Exact entry ID to read (re-attaches original images if present)." })),
   list: Type.Optional(Type.Boolean({ description: "List entries on this branch." })),
   window: Type.Optional(Type.Number({ description: "Filter by 1-based window number (search/list)." })),
-  limit: Type.Optional(Type.Number({ description: "Max hits or items." })),
+  limit: Type.Optional(Type.Number({ description: "Max hits (search, default 20) or items (list, default 50)." })),
   offset: Type.Optional(Type.Number({ description: "Pagination offset (hits for search/list, chars for id read)." })),
-  from: Type.Optional(Type.Union([Type.Literal("oldest"), Type.Literal("newest")])),
+  from: Type.Optional(
+    Type.Union([Type.Literal("oldest"), Type.Literal("newest")], {
+      description: "Sort order for search/list: 'oldest' (default) or 'newest' (use 'newest' to find recent work).",
+    }),
+  ),
   context: Type.Optional(Type.Number({ description: "Neighboring entries around id (default 1)." })),
 });
 
@@ -575,7 +579,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       if (minNetReclaim > 0 && netReclaimTokens < minNetReclaim) {
         return {
           ok: false,
-          message: `too little net reclaimable context (~${netReclaimTokens} tokens < ${minNetReclaim} threshold).`,
+          message: `rolling over now would reclaim only ~${netReclaimTokens} tokens (minimum ${minNetReclaim}), so none is needed; continue the task. Only if the user explicitly asked for a fresh window, call new_context({ userRequested: true }).`,
         };
       }
 
@@ -770,16 +774,18 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       parameters: NEW_CONTEXT_PARAMS,
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         recordProtocolCall(branchOf(ctx), toolCallId);
-        const fail = (msg: string) => {
+        const fail = (msg: string, recoveryHint?: string) => {
+          // Store only the core reason in maintenance.lastError so attempt #2 never contradicts itself with stale preview advice (H2).
           if (maintenance.kind === "requested") maintenance.lastError = msg;
+          const full = recoveryHint ? `${msg} ${recoveryHint}` : msg;
           return {
-            content: [{ type: "text" as const, text: `new_context refused: ${msg}` }],
-            details: { status: "refused" as const, reason: msg },
+            content: [{ type: "text" as const, text: `new_context refused: ${full}` }],
+            details: { status: "refused" as const, reason: full },
             isError: false,
           };
         };
 
-        if (scheduled) return fail("rollover already scheduled for the end of this turn.");
+        if (scheduled) return fail("rollover already scheduled for the end of this turn. End the turn now without calling new_context again.");
 
         const hasSubmission =
           params.keepSections !== undefined ||
@@ -790,11 +796,11 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         // Mode A: Paginate an existing draft
         if (params.draftId && !hasSubmission && params.page !== undefined) {
           const draft = drafts.get(params.draftId);
-          if (!draft) return fail(`unknown draftId "${params.draftId}". Call new_context() to generate a fresh outline.`);
+          if (!draft) return fail(`unknown draftId "${params.draftId}".`, "Call new_context() to generate a fresh outline.");
           const err = isDraftStillValid(draft, ctx);
           if (err) {
             drafts.delete(params.draftId);
-            return fail(`${err}. Call new_context() to generate a fresh outline.`);
+            return fail(`${err}.`, "Call new_context() to generate a fresh outline.");
           }
           previewedThisRun = true;
           return {
@@ -806,16 +812,16 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         // Mode B: Submit two-zone curation for a locked draftId
         if (hasSubmission) {
           if (!params.draftId) {
-            return fail("missing draftId. Call new_context() first to inspect the outline and obtain a draftId.");
+            return fail("missing draftId.", "Call new_context() first to inspect the outline and obtain a draftId.");
           }
           const draft = drafts.get(params.draftId);
           if (!draft) {
-            return fail(`unknown or expired draftId "${params.draftId}". Call new_context() to obtain a fresh outline.`);
+            return fail(`unknown or expired draftId "${params.draftId}".`, "Call new_context() to obtain a fresh outline.");
           }
           const validityErr = isDraftStillValid(draft, ctx);
           if (validityErr) {
             drafts.delete(params.draftId);
-            return fail(`${validityErr}. Call new_context() to obtain a fresh outline.`);
+            return fail(`${validityErr}.`, "Call new_context() to obtain a fresh outline.");
           }
           const varsLine = queryCodemodeVars(pi);
           const validated = validateAndMaterialize({
@@ -863,6 +869,14 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
               totalTokens: validated.totalTokens,
             },
           };
+        }
+
+        // Guard against stray draftId-only or page-only calls silently opening a new draft (M7)
+        if (params.draftId !== undefined || params.page !== undefined) {
+          return fail(
+            "draftId alone or page alone does nothing.",
+            "Pass { draftId, page } to view a page, or pass draftId with keepSections/sections/keep/items to submit.",
+          );
         }
 
         // Mode C: Preview outline (does NOT set busy)
@@ -915,7 +929,12 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
           const r = readHistory(items, params.id, params.context ?? 1);
           if (!r) {
             return {
-              content: [{ type: "text" as const, text: `history: entry "${params.id}" not found on this branch.` }],
+              content: [
+                {
+                  type: "text" as const,
+                  text: `history: entry "${params.id}" not found on this branch. Use an ID from a [history: ...] footer or history({ query }) / history({ list: true, from: "newest" }).`,
+                },
+              ],
               details: {},
               isError: false,
             };
@@ -1376,7 +1395,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
           m.content = "[pi-curate] (earlier idle tidy continuation — expired; no action required)";
         } else if (m.customType === REMINDER_CUSTOM_TYPE) {
           const scope = m.details as { window?: number } | undefined;
-          if (scope?.window === win) continue;
+          if (scope?.window === win && activeAttempt === null) continue;
           m.content = "[pi-curate] (earlier rollover reminder — expired; no action required)";
         } else if (m.customType === MAINTENANCE_CUSTOM_TYPE) {
           const scope = m.details as { attempt?: number; window?: number } | undefined;

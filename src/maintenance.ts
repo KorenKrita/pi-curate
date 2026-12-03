@@ -52,7 +52,7 @@ export function reminderText(outlineText: string): string {
   return [
     "[pi-curate] Soft context-window reminder (not forced): context usage crossed the soft threshold.",
     "No action is required now. You may finish the current batch of tasks or topic first.",
-    "If you choose to roll over now, submit using the draft below in a standalone call (or standalone codemode cell). If you do more work first, call new_context() for a fresh outline when you are ready (reusing an older draft after later turns leaves those turns in the tail).",
+    "If you choose to roll over now, submit using the draft below in a standalone call (or standalone codemode cell). If you do more work first, call new_context() for a fresh outline when you are ready (an older draft still works, but turns after it stay verbatim in the next window instead of being summarized).",
     "",
     outlineText,
   ].join("\n");
@@ -60,12 +60,17 @@ export function reminderText(outlineText: string): string {
 
 export function maintenanceRequestText(attempt: number, outlineText: string, priorError?: string, draftId?: string): string {
   const draftRef = draftId ? `draftId="${draftId}"` : "the draft below";
+  const isFinal = attempt >= MAX_MAINTENANCE_ATTEMPTS;
   const head = [
-    `[pi-curate maintenance #${attempt}/${MAX_MAINTENANCE_ATTEMPTS}] Context pressure has reached the forced rollover zone.`,
+    `[pi-curate maintenance #${attempt}/${MAX_MAINTENANCE_ATTEMPTS}] Host notice (not from the user): context pressure has reached the forced rollover zone.${isFinal ? " This is the final attempt; if it fails, the host will cut context mechanically without model curation." : ""}`,
   ];
-  if (priorError) head.push(`Previous submission failed: ${priorError}`);
+  if (priorError) {
+    head.push(`Previous submission failed: ${priorError}`);
+  } else if (attempt > 1) {
+    head.push("Previous attempt did not submit a valid new_context handoff.");
+  }
   head.push(
-    `Submit your handoff now in a standalone call (or standalone codemode cell) using ${draftRef}. Use the current conversation for the summary and cite only outline IDs you have seen. Do not start other work or call other tools.`,
+    `Submit your handoff now as your only action using ${draftRef} (do not preview, paginate, start other work, or call other tools; every non-submitting turn counts as an attempt). Use the current conversation for the summary and cite only outline IDs shown below.`,
     "",
     outlineText,
   );

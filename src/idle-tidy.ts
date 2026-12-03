@@ -5,7 +5,7 @@ export const IDLE_TIDY_CUSTOM_TYPE = "pi-curate/idle-tidy";
 export function idleTidyText(outlineText: string): string {
   return [
     "[pi-curate] Idle context tidy: this session has been idle with reclaimable context.",
-    "If a fresh window would help, submit the supplied draft via new_context in a standalone call (or standalone codemode cell). Otherwise end this run without taking action.",
+    "No user is waiting; do not ask questions. If a fresh window would help, submit the supplied draft via new_context in a standalone call (or standalone codemode cell). Otherwise decline with at most one short line and end this run.",
     "In either case, this is housekeeping—do not resume prior work or execute earlier next steps.",
     "",
     outlineText,

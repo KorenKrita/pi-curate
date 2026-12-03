@@ -524,7 +524,7 @@ function clip(s: string, max: number): string {
 export function renderSearch(r: SearchResult, opts: SearchOptions): string {
   const off = opts.offset ?? 0;
   const head = `history search ${JSON.stringify(opts.query)}${opts.window !== undefined ? ` window #${opts.window}` : ""}: ${r.hits.length} hit${r.hits.length === 1 ? "" : "s"}${off ? ` (from #${off + 1})` : ""} in ${r.scanned} entries (${opts.from ?? "oldest"} first)${r.truncated ? ` — more hits: repeat with offset: ${off + r.hits.length}` : ""}`;
-  if (r.hits.length === 0) return head;
+  if (r.hits.length === 0) return `${head}. No literal matches (case-insensitive, not regex/fuzzy). Try fewer words, an OR array, or omit window.`;
   const lines = r.hits.map(
     (h) => `- [history entry=${h.id}] w${h.window} ${h.role} · ${h.label}\n  ${h.snippet}${h.moreMatches ? ` (+${h.moreMatches} more)` : ""}`,
   );
@@ -568,7 +568,8 @@ export function renderList(
 ): string {
   const dir = r.from === "newest" ? " (newest first)" : "";
   const shownRange = r.items.length === 0 ? "0" : `${r.offset + 1}–${r.offset + r.items.length}`;
-  const head = `history list${window !== undefined ? ` window #${window}` : ""}${dir}: showing ${shownRange} of ${r.total}`;
+  const more = r.offset + r.items.length < r.total ? ` — more: repeat with offset: ${r.offset + r.items.length}` : "";
+  const head = `history list${window !== undefined ? ` window #${window}` : ""}${dir}: showing ${shownRange} of ${r.total}${more}`;
   const lines = r.items.map((it) => `- [history entry=${it.id}] w${it.window} ${it.role} · ${it.label}`);
   return [head, ...lines].join("\n");
 }

@@ -919,4 +919,51 @@ describe("review e4ED permanent regressions", () => {
       session.dispose();
     }
   });
+
+  test("Opus copy review guards: draftId-only or page-only refuses instead of silently opening a new draft, and maintenance attempt #2 strips stale preview advice", async () => {
+    let refDraftOnly = "";
+    let refPageOnly = "";
+    let maint2Msg = "";
+    const { session } = await createHost({
+      curateConfig: { reminderThresholdTokens: 3_000, fallbackThresholdTokens: 4_000, minReclaimTokens: 0 },
+      responses: (s) => [
+        // Trigger stray page-only and draftId-only calls before crossing fallback
+        record(s, fauxAssistantMessage([fauxToolCall("new_context", { page: 2 })], { stopReason: "toolUse" })),
+        record(s, (ctx) => {
+          const lastTool = [...ctx.messages].reverse().find((m) => m.role === "toolResult") as any;
+          refPageOnly = lastTool.content.map((c: any) => c.text).join("\n");
+          return fauxAssistantMessage([fauxToolCall("new_context", { draftId: "d-deadbeef" })], { stopReason: "toolUse" });
+        }),
+        record(s, (ctx) => {
+          const lastTool = [...ctx.messages].reverse().find((m) => m.role === "toolResult") as any;
+          refDraftOnly = lastTool.content.map((c: any) => c.text).join("\n");
+          return fauxAssistantMessage([fauxToolCall("dump", { size: 18_000 })], { stopReason: "toolUse" });
+        }),
+        // Maintenance #1 arrives -> submit with unknown draftId to trigger refusal with recoveryHint
+        record(s, fauxAssistantMessage([fauxToolCall("new_context", { draftId: "d-wrong", sections: { Task: "x" } })], { stopReason: "toolUse" })),
+        // Maintenance #2 arrives -> capture full message to verify no contradictory "Call new_context() to obtain a fresh outline" inside lastError
+        record(s, (ctx) => {
+          maint2Msg = JSON.stringify(ctx.messages);
+          const draftId = parseDraftId(maint2Msg.slice(maint2Msg.lastIndexOf("[pi-curate maintenance #2/2]")));
+          return fauxAssistantMessage([fauxToolCall("new_context", { draftId, sections: { Task: "Recovered cleanly." } })], { stopReason: "toolUse" });
+        }),
+        record(s, fauxAssistantMessage("Scheduled.")),
+        record(s, fauxAssistantMessage("Done in W2.")),
+      ],
+    });
+
+    try {
+      await session.prompt("Test stray args and maintenance #2.");
+      await session.waitForIdle();
+
+      expect(refPageOnly).toContain("draftId alone or page alone does nothing");
+      expect(refDraftOnly).toContain("draftId alone or page alone does nothing");
+      const m2Slice = maint2Msg.slice(maint2Msg.lastIndexOf("[pi-curate maintenance #2/2]"));
+      expect(m2Slice).toContain('unknown or expired draftId \\"d-wrong\\"');
+      expect(m2Slice).not.toContain("Call new_context() to obtain a fresh outline");
+      expect(m2Slice).toContain("final attempt");
+    } finally {
+      session.dispose();
+    }
+  });
 });

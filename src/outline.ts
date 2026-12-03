@@ -463,23 +463,45 @@ export function renderOutlinePage(draft: OutlineDraft, pageNum: number, config: 
   const calNote = draft.calibrated ? ` · live scale ${draft.calibrationFactor.toFixed(2)}x` : "";
   const lines: string[] = [
     `[pi-curate outline] draftId=${draft.draftId} · window #${draft.window} → #${draft.window + 1} · page ${clamped}/${totalPages} (${totalCount} items${calNote})`,
-    `Limits (pure handoff <= ${config.maxHandoffTokens}t): Summary sections <= ${config.maxSectionsTokens}t total (${config.maxSectionTokens}t/section, max ${config.maxSections}); keep <= ${config.maxKeepItemTokens}t each; rewrite <= ${config.maxRewriteItemTokens}t each.`,
-    `Use sections (${CANONICAL_SECTIONS.join(", ")}; custom names allowed) for current goal, decisions, verified state, and unfinished user requests. Use keep/items for exact wording, constraints, errors, or condensed results. Omit superseded steps; do not invent a next task.`,
+    `Limits (total handoff <= ${config.maxHandoffTokens}t): Summary sections <= ${config.maxSectionsTokens}t total (${config.maxSectionTokens}t/section, max ${config.maxSections} sections); keep <= ${config.maxKeepItemTokens}t each; rewrite <= ${config.maxRewriteItemTokens}t each.`,
+    `Use sections (${CANONICAL_SECTIONS.join(", ")}; custom names allowed) for current goal, decisions, verified state (including running background job IDs from jobs() if any), and unfinished user requests; if nothing is pending, state "Task complete; nothing pending" in State and omit Next. Use keep/items for exact wording, constraints, errors, or condensed results. Only listed sections/items survive; omit superseded steps and do not invent a next task.`,
     `To submit draft "${draft.draftId}", call new_context in a standalone call (or standalone codemode cell) with draftId and keepSections/sections/keep/items.`,
   ];
 
   if (totalPages > 1) {
-    lines.push(
-      `Pagination: ${totalCount} items across ${totalPages} pages (oldest-first: inherited material and older entries start on page 1; latest work is on page ${totalPages}). For an elective rollover, inspect page ${totalPages} via new_context({ draftId: "${draft.draftId}", page: ${totalPages} }) before submitting.`,
-    );
+    if (draft.origin === "maintenance" || draft.origin === "idle_tidy") {
+      lines.push(
+        `Pagination: ${totalCount} items across ${totalPages} pages. Do not paginate during ${draft.origin === "maintenance" ? "forced maintenance" : "idle tidy"}; cite only IDs shown on this page.`,
+      );
+    } else {
+      const middleHint = totalPages > 2 ? ` Pages 2–${totalPages - 1} hold older entries—open them only if you need an ID from them.` : "";
+      lines.push(
+        `Pagination: ${totalCount} items across ${totalPages} pages (oldest-first: inherited material and older entries start on page 1; latest work is on page ${totalPages}).${middleHint} Inspect page ${totalPages} via new_context({ draftId: "${draft.draftId}", page: ${totalPages} }) before submitting.`,
+      );
+    }
+  }
+
+  const entryRows = rows.filter((r): r is Extract<OutlineRow, { kind: "entry" }> => r.kind === "entry");
+  const flagHints: string[] = [];
+  if (entryRows.some((r) => (r.entry.skillPaths?.length ?? 0) > 0)) {
+    flagHints.push("[skill: path] skill file was read—record the path in Refs and re-read after rollover instead of keeping full text");
+  }
+  if (entryRows.some((r) => (r.entry.imageCount ?? 0) > 0)) {
+    flagHints.push("[N images] originals stay reachable via history({ id })");
+  }
+  if (entryRows.some((r) => r.entry.rewriteOnly)) {
+    flagHints.push("[rewrite only] too large for keep; condense via items[]");
+  }
+  if (flagHints.length > 0) {
+    lines.push(`Flags: ${flagHints.join(" | ")}.`);
   }
 
   if (secRows.length > 0) {
-    lines.push("", "### Zone 1 — Inherited Handoff Summary sections (use keepSections or overwrite in sections)");
+    lines.push("", "### Zone 1 — Inherited Handoff Summary sections (pass bare names like \"Task\" in keepSections or rewrite in sections; unlisted sections are dropped)");
     for (const r of secRows) lines.push(formatSectionRow(r.section));
   }
   if (inhItems.length > 0) {
-    lines.push("", "### Zone 2 — Inherited Curated Evidence items (use keep or cite in items[].sources)");
+    lines.push("", "### Zone 2 — Inherited Curated Evidence items (carry with keep or cite in items[].sources; unlisted items are dropped)");
     for (const r of inhItems) lines.push(formatEntryRow(r.entry));
   }
   if (curItems.length > 0) {
@@ -535,7 +557,8 @@ export function validateAndMaterialize(params: {
     }
     const inherited = draft.inheritedSectionByName.get(name);
     if (!inherited) {
-      errors.push(`keepSections cites unknown inherited section "${name}".`);
+      const avail = [...draft.inheritedSectionByName.keys()];
+      errors.push(`keepSections cites unknown inherited section "${name}". Available: ${avail.length > 0 ? avail.join(", ") : "(none)"} (use bare name without "sec:").`);
       continue;
     }
     if (Object.prototype.hasOwnProperty.call(writtenSections, name) && writtenSections[name]!.trim().length > 0) {
@@ -551,7 +574,7 @@ export function validateAndMaterialize(params: {
     const body = typeof rawBody === "string" ? rawBody.trim() : "";
     if (!body) continue; // empty string explicitly omits/deletes section
     if (!SECTION_NAME_RE.test(name)) {
-      errors.push(`invalid section name "${name}" (must start with a letter and be <= 32 chars).`);
+      errors.push(`invalid section name "${name}" (letters, digits, spaces, _ or - only; must start with a letter; max 32 chars).`);
       continue;
     }
     if (seenSectionNames.has(name)) {
@@ -571,7 +594,8 @@ export function validateAndMaterialize(params: {
   }
   const sectionsTokens = finalSections.reduce((acc, s) => acc + s.tokens, 0);
   if (sectionsTokens > config.maxSectionsTokens) {
-    errors.push(`Handoff Summary sections total ~${sectionsTokens} tokens (limit ${config.maxSectionsTokens}); tighten them.`);
+    const topSecs = [...finalSections].sort((a, b) => b.tokens - a.tokens).slice(0, 3).map((s) => `${s.name} ~${s.tokens}t`).join(", ");
+    errors.push(`Handoff Summary sections total ~${sectionsTokens} tokens (limit ${config.maxSectionsTokens}); cut >= ${sectionsTokens - config.maxSectionsTokens}t. Largest: ${topSecs}.`);
   }
 
   // --- Zone 2: Curated Evidence items ---
@@ -589,7 +613,7 @@ export function validateAndMaterialize(params: {
     keepSet.add(id);
     const entry = draft.byId.get(id);
     if (!entry) {
-      errors.push(`keep id "${id}" is not in draft ${draft.draftId}.`);
+      errors.push(`keep id "${id}" is not in draft ${draft.draftId}. Copy IDs from the outline [brackets]; section names go in keepSections, not keep.`);
       continue;
     }
     if (entry.tokens > config.maxKeepItemTokens) {
@@ -664,7 +688,7 @@ export function validateAndMaterialize(params: {
       }
       const entry = draft.byId.get(src);
       if (!entry) {
-        errors.push(`items[${i}] ("${itemId}") cites unknown source "${src}" not in draft ${draft.draftId}.`);
+        errors.push(`items[${i}] ("${itemId}") cites unknown source "${src}" not in draft ${draft.draftId} (use outline IDs from this draft; earlier-window history entry IDs are not accepted).`);
         continue;
       }
       if (entry.rawSources.length === 0) {
@@ -709,7 +733,13 @@ export function validateAndMaterialize(params: {
     return {
       ok: false,
       errors: [
-        `Total rendered handoff is ~${baseTokens} tokens (limit ${config.maxHandoffTokens}, including headers and citations). Trim sections or items before submitting.`,
+        (() => {
+          const parts = [
+            ...finalSections.map((s) => ({ name: `section:${s.name}`, tokens: s.tokens })),
+            ...finalItems.map((it) => ({ name: `item:${it.id}`, tokens: it.tokens })),
+          ].sort((a, b) => b.tokens - a.tokens).slice(0, 4).map((p) => `${p.name} ~${p.tokens}t`).join(", ");
+          return `Total rendered handoff is ~${baseTokens} tokens (limit ${config.maxHandoffTokens}, including headers and citations); cut >= ${baseTokens - config.maxHandoffTokens}t.${parts ? ` Largest: ${parts}.` : ""}`;
+        })(),
       ],
     };
   }
