@@ -51,19 +51,23 @@ export const MAX_MAINTENANCE_ATTEMPTS = 2;
 export function reminderText(outlineText: string): string {
   return [
     "[pi-curate] Soft context-window reminder (not forced): context usage crossed the soft threshold.",
-    "You do NOT need to roll over immediately—feel free to finish the current batch of tasks or topic first, then call new_context() when you reach a clean stopping point (rollover is only enforced near the hard fallback threshold).",
-    "If you want to roll over right now using this snapshot, call new_context({ draftId, keepSections?, sections?, keep?, items? }) in a standalone call (without unrelated prose or tools).",
+    "No action is required now. You may finish the current batch of tasks or topic first.",
+    "If you choose to roll over now, submit using the draft below in a standalone call (or standalone codemode cell). If you do more work first, call new_context() for a fresh outline when you are ready (reusing an older draft after later turns leaves those turns in the tail).",
     "",
     outlineText,
   ].join("\n");
 }
 
-export function maintenanceRequestText(attempt: number, outlineText: string, priorError?: string): string {
+export function maintenanceRequestText(attempt: number, outlineText: string, priorError?: string, draftId?: string): string {
+  const draftRef = draftId ? `draftId="${draftId}"` : "the draft below";
   const head = [
     `[pi-curate maintenance #${attempt}/${MAX_MAINTENANCE_ATTEMPTS}] Context pressure has reached the forced rollover zone.`,
-    "Submit new_context({ draftId, keepSections?, sections?, keep?, items? }) now in a standalone call using the outline below. Do not call other tools.",
   ];
   if (priorError) head.push(`Previous submission failed: ${priorError}`);
-  head.push("", outlineText);
+  head.push(
+    `Submit your handoff now in a standalone call (or standalone codemode cell) using ${draftRef}. Use the current conversation for the summary and cite only outline IDs you have seen. Do not start other work or call other tools.`,
+    "",
+    outlineText,
+  );
   return head.join("\n");
 }

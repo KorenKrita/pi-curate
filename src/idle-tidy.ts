@@ -4,9 +4,9 @@ export const IDLE_TIDY_CUSTOM_TYPE = "pi-curate/idle-tidy";
 
 export function idleTidyText(outlineText: string): string {
   return [
-    "[pi-curate] Idle context tidy: this session has been idle with enough reclaimable context to roll over cleanly.",
-    "Review the outline below and call new_context({ draftId, keepSections?, sections?, keep?, items? }) if a fresh window is worthwhile, or simply end your turn if no rollover is needed.",
-    "This is housekeeping, not a new user task: do not resume unrelated work or execute prior next steps.",
+    "[pi-curate] Idle context tidy: this session has been idle with reclaimable context.",
+    "If a fresh window would help, submit the supplied draft via new_context in a standalone call (or standalone codemode cell). Otherwise end this run without taking action.",
+    "In either case, this is housekeeping—do not resume prior work or execute earlier next steps.",
     "",
     outlineText,
   ].join("\n");

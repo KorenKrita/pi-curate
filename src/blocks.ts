@@ -129,13 +129,13 @@ function renderOneItem(it: CuratedItem): string {
 export function renderHandoffSummary(input: RenderHandoffInput): string {
   const lines: string[] = [
     `Context window #${input.window} started (previous #${input.previousWindow}, rollover reason: ${input.reason}).`,
-    `Full raw transcript remains on this branch: use history({ id }) to inspect any [history: ...] entry (including original images), or history({ query }) to search dropped entries.`,
+    `Readable entries on this branch remain accessible: use history({ id }) to inspect any [history: ...] entry (including original images), or history({ query }) to search dropped entries.`,
   ];
 
   if (!input.curated) {
     lines.push(
       "",
-      "[pi-curate] Automatic fallback rollover: model curation did not complete before the window limit. Prior sections/items below are from an earlier window and may be outdated — verify before acting; uncurated recent entries remain searchable via history().",
+      "[pi-curate] Automatic fallback rollover: model curation did not complete before the window limit. Prior sections/items below are from an earlier window and may be outdated — verify before acting; uncurated recent entries remain searchable via the history tool.",
     );
   }
 

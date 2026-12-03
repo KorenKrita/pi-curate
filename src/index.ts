@@ -70,9 +70,10 @@ export const TIDY_CONTINUE_CUSTOM_TYPE = "pi-curate/tidy-continue";
 export const REMINDER_CUSTOM_TYPE = "pi-curate/reminder";
 export const MAINTENANCE_CUSTOM_TYPE = "pi-curate/maintenance";
 
-const SCHEDULED_CONTINUE = "[pi-curate] New context window started. Continue from the curated context above.";
+const SCHEDULED_CONTINUE =
+  "[pi-curate] New context window started. Resume only unfinished work already requested by the user. If the task is complete and there is no new request, stop.";
 const FALLBACK_CONTINUE =
-  "[pi-curate] New context window started after the maintenance checkpoint. Review the fallback context above and continue.";
+  "[pi-curate] New context window started after an automatic fallback rollover. Verify the prior context above and resume only unfinished work already requested by the user; if nothing is pending, stop.";
 const TIDY_CONTINUE =
   "[pi-curate] New context window started. Idle context tidy is complete. Do not resume any work. End this run now.";
 
@@ -81,7 +82,7 @@ const REWRITE_ITEM_SCHEMA = Type.Object({
   label: Type.String({ description: "Short one-line title shown in the next window's outline." }),
   body: Type.String({ description: "Condensed evidence/findings extracted from the cited sources." }),
   sources: Type.Array(Type.String(), {
-    description: "Required outline IDs (current entries or inherited evidence items) backing this rewrite.",
+    description: "Required outline IDs (current entries or inherited evidence items, not section names) backing this rewrite.",
   }),
 });
 
@@ -102,7 +103,7 @@ const NEW_CONTEXT_PARAMS = Type.Object({
   ),
   keep: Type.Optional(
     Type.Array(Type.String(), {
-      description: "Outline IDs (inherited evidence items or short current entries) to carry forward verbatim without rewriting.",
+      description: "Outline IDs (inherited evidence items or short current entries, not section names) to carry forward as-is (inherited rewrites remain rewrites).",
     }),
   ),
   items: Type.Optional(
@@ -110,7 +111,7 @@ const NEW_CONTEXT_PARAMS = Type.Object({
       description: "Condensed rewrites of large tool outputs or multi-step explorations, each citing its source outline IDs.",
     }),
   ),
-  userRequested: Type.Optional(Type.Boolean({ description: "Set true when the user explicitly asked for a fresh window." })),
+  userRequested: Type.Optional(Type.Boolean({ description: "Set true only when the user explicitly asked for a fresh context window." })),
 });
 
 const HISTORY_PARAMS = Type.Object({
@@ -127,11 +128,11 @@ const HISTORY_PARAMS = Type.Object({
 const SYSTEM_PROMPT_SECTION = `## Context rollover and history
 
 You have two context tools: \`new_context\` and \`history\`.
-- \`new_context()\` (no draftId): previews an outline of inherited sections/evidence and entries in the current window, returning a \`draftId\` and token limits.
-- \`new_context({ draftId, page })\`: inspects another page of that outline.
-- \`new_context({ draftId, keepSections?, sections?, keep?, items? })\`: submits your two-zone handoff (Zone 1: Handoff Summary sections such as ${CANONICAL_SECTIONS.join("/")}; Zone 2: Curated Evidence via verbatim \`keep\` and condensed \`items\` with \`sources\`) and schedules a clean full-window rollover at the end of this turn. Submit in a standalone tool call without unrelated prose or other tools.
-- \`history({ id } | { query } | { list: true })\`: reads or searches the full branch transcript across all windows. \`history({ id })\` also re-attaches original image attachments when present.
-- When a host reminder, idle tidy, or maintenance request already embeds an outline with a \`draftId\`, submit directly in one step. During idle tidy, end the run without resuming unrelated work.`;
+- \`new_context()\` (no draftId): previews a paginated outline of inherited sections/evidence and current-window entries, returning a \`draftId\` and token limits.
+- \`new_context({ draftId, page })\`: views another page of that outline.
+- \`new_context({ draftId, keepSections?, sections?, keep?, items? })\`: submits your two-zone handoff (Zone 1: Handoff Summary sections; Zone 2: Curated Evidence via \`keep\` and condensed \`items\` citing outline \`sources\`) and schedules a clean rollover at the end of this turn. Submit in a standalone call (or standalone codemode cell) without unrelated prose or other tools.
+- \`history({ id } | { query } | { list: true })\`: reads or searches readable entries on this branch across windows; \`history({ id })\` re-attaches original images when present.
+- An outline is a snapshot, not a request to roll over. Follow the notice that supplied it. If you choose or are required to roll over now, submit its \`draftId\` directly without a second preview. During idle tidy, never resume prior work.`;
 
 interface ScheduledRollover {
   draft: OutlineDraft;
@@ -765,7 +766,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       name: NEW_CONTEXT_TOOL_NAME,
       label: "New Context",
       description:
-        "Curate and start a fresh context window. Call with no draftId to inspect the outline; pass draftId + page to paginate; pass draftId + keepSections/sections/keep/items in a standalone call to submit your two-zone handoff and schedule rollover.",
+        "Preview/paginate a context outline or submit a two-zone handoff to schedule a fresh context window. Call with no draftId to preview; pass draftId + page to paginate; pass draftId + keepSections/sections/keep/items in a standalone call (or standalone codemode cell) to submit.",
       parameters: NEW_CONTEXT_PARAMS,
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         recordProtocolCall(branchOf(ctx), toolCallId);
@@ -894,7 +895,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       name: HISTORY_TOOL_NAME,
       label: "History",
       description:
-        "Search, list, or read earlier entries on the current session branch (including previous windows). Pass exactly one of query, id, or list: true. Reading by id re-attaches original images when present.",
+        "Search, list, or read readable earlier entries on the current session branch across windows. Pass exactly one of query, id, or list: true. Reading by id re-attaches original images when present.",
       parameters: HISTORY_PARAMS,
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         const modes = [params.query !== undefined, params.id !== undefined, params.list === true].filter(Boolean).length;
@@ -1104,7 +1105,8 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
             event.entries,
             pending.scheduledAtLeafId,
           );
-          const continueText = idleTidy.activeRequest !== null ? TIDY_CONTINUE : FALLBACK_CONTINUE;
+          // Model successfully submitted curation under maintenance pressure -> use curated continuation, not mechanical-fallback warning
+          const continueText = idleTidy.activeRequest !== null ? TIDY_CONTINUE : SCHEDULED_CONTINUE;
           const entries = buildBoundaryDrafts(
             ctx,
             {
@@ -1150,7 +1152,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
             pi.sendMessage(
               {
                 customType: MAINTENANCE_CUSTOM_TYPE,
-                content: maintenanceRequestText(nextAttempt, renderOutlinePage(created.draft, 1, config), priorError),
+                content: maintenanceRequestText(nextAttempt, renderOutlinePage(created.draft, 1, config), priorError, created.draft.draftId),
                 display: true,
                 details: { piKind: "protocol", attempt: nextAttempt, window: win, draftId: created.draft.draftId },
               },
@@ -1196,7 +1198,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         pi.sendMessage(
           {
             customType: MAINTENANCE_CUSTOM_TYPE,
-            content: maintenanceRequestText(1, renderOutlinePage(created.draft, 1, config)),
+            content: maintenanceRequestText(1, renderOutlinePage(created.draft, 1, config), undefined, created.draft.draftId),
             display: true,
             details: { piKind: "protocol", attempt: 1, window: win, draftId: created.draft.draftId },
           },
@@ -1379,7 +1381,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         } else if (m.customType === MAINTENANCE_CUSTOM_TYPE) {
           const scope = m.details as { attempt?: number; window?: number } | undefined;
           if (activeAttempt !== null && scope?.attempt === activeAttempt && scope.window === win) continue;
-          m.content = `[pi-curate] (earlier maintenance request #${scope?.attempt ?? "?"} — completed; no action required)`;
+          m.content = `[pi-curate] (earlier maintenance request #${scope?.attempt ?? "?"} — inactive; no action required)`;
         }
       }
       return undefined;

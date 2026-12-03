@@ -464,13 +464,13 @@ export function renderOutlinePage(draft: OutlineDraft, pageNum: number, config: 
   const lines: string[] = [
     `[pi-curate outline] draftId=${draft.draftId} · window #${draft.window} → #${draft.window + 1} · page ${clamped}/${totalPages} (${totalCount} items${calNote})`,
     `Limits (pure handoff <= ${config.maxHandoffTokens}t): Summary sections <= ${config.maxSectionsTokens}t total (${config.maxSectionTokens}t/section, max ${config.maxSections}); keep <= ${config.maxKeepItemTokens}t each; rewrite <= ${config.maxRewriteItemTokens}t each.`,
-    `Canonical sections: ${CANONICAL_SECTIONS.join(", ")} (custom names allowed). Submit in a standalone tool call:`,
-    `new_context({ draftId: "${draft.draftId}", keepSections?: ["Task", ...], sections?: { Task: "...", State: "...", Decisions: "...", Next: "...", Refs: "..." }, keep?: ["id", ...], items?: [{ id?, label, body, sources: ["id", ...] }] })`,
+    `Use sections (${CANONICAL_SECTIONS.join(", ")}; custom names allowed) for current goal, decisions, verified state, and unfinished user requests. Use keep/items for exact wording, constraints, errors, or condensed results. Omit superseded steps; do not invent a next task.`,
+    `To submit draft "${draft.draftId}", call new_context in a standalone call (or standalone codemode cell) with draftId and keepSections/sections/keep/items.`,
   ];
 
   if (totalPages > 1) {
     lines.push(
-      `Pagination: ${totalCount} items across ${totalPages} pages. View another page via new_context({ draftId: "${draft.draftId}", page: <1..${totalPages}> }).`,
+      `Pagination: ${totalCount} items across ${totalPages} pages (oldest-first: inherited material and older entries start on page 1; latest work is on page ${totalPages}). For an elective rollover, inspect page ${totalPages} via new_context({ draftId: "${draft.draftId}", page: ${totalPages} }) before submitting.`,
     );
   }
 
