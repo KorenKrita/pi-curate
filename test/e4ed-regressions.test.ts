@@ -83,8 +83,8 @@ async function createHost(opts: {
       ...(opts.beforeExtensions ?? []),
       createPiCurateExtension({ minReclaimTokens: 200, ...opts.curateConfig }),
       (pi) => {
-        pi.events.on("pi-note-context:busy", () => busyEvents.push("busy"));
-        pi.events.on("pi-note-context:idle", () => busyEvents.push("idle"));
+        pi.events.on("pi-curate:busy", () => busyEvents.push("busy"));
+        pi.events.on("pi-curate:idle", () => busyEvents.push("idle"));
         if (opts.onToolEnd) {
           pi.on("tool_execution_end", (event) => opts.onToolEnd!(event.toolName, sessionRef));
         }
@@ -245,32 +245,33 @@ describe("review e4ED permanent regressions", () => {
     }
   });
 
-  test("B5: mixed turn with repeated toolCallId shrinks the earlier outline result rather than overwriting with the later submit result", async () => {
+  test("B5: mixed turn after cutoff with repeated toolCallId shrinks the earlier paginate result rather than overwriting with the later submit result", async () => {
     let draftId = "";
     const { session, seen } = await createHost({
       responses: (s) => [
         record(s, fauxAssistantMessage([fauxToolCall("dump", { size: 700 })], { stopReason: "toolUse" })),
         record(s, fauxAssistantMessage("Done.")),
-        // Mixed turn (prose + new_context preview with fixed ID "dup-id")
-        record(
-          s,
-          fauxAssistantMessage(
-            [
-              { type: "text", text: "MIXED_PROSE_BEFORE_ROLLOVER" },
-              fauxToolCall("new_context", {}, { id: "dup-id" }),
-            ],
-            { stopReason: "toolUse" },
-          ),
-        ),
-        // Second turn reuses exact same toolCallId "dup-id" for pure submit!
+        // Pure preview first establishes snapshotCutoffId before the mixed turn
+        record(s, fauxAssistantMessage([fauxToolCall("new_context", {}, { id: "preview-1" })], { stopReason: "toolUse" })),
+        // Post-cutoff mixed turn (prose + paginate reusing fixed ID "dup-id")
         record(s, (ctx) => {
           const lastTool = [...ctx.messages].reverse().find((m) => m.role === "toolResult") as any;
           draftId = parseDraftId(lastTool.content.map((c: any) => c.text).join("\n"));
           return fauxAssistantMessage(
-            [fauxToolCall("new_context", { draftId, sections: { Task: "Merged." } }, { id: "dup-id" })],
+            [
+              { type: "text", text: "MIXED_PROSE_BEFORE_ROLLOVER" },
+              fauxToolCall("new_context", { draftId, page: 1 }, { id: "dup-id" }),
+            ],
             { stopReason: "toolUse" },
           );
         }),
+        // Next turn reuses exact same toolCallId "dup-id" for pure submit!
+        record(s, () =>
+          fauxAssistantMessage(
+            [fauxToolCall("new_context", { draftId, sections: { Task: "Merged." } }, { id: "dup-id" })],
+            { stopReason: "toolUse" },
+          ),
+        ),
         record(s, fauxAssistantMessage("Scheduled.")),
         record(s, fauxAssistantMessage("Continuing in W2.")),
       ],
@@ -470,5 +471,362 @@ describe("review e4ED permanent regressions", () => {
     expect(timers).toHaveLength(2);
     timers[1]!();
     expect(fired).toBe(2);
+  });
+
+  test("polish #1: legacy note-context/* protocol messages and excluded customTypes (day-pulse) are omitted from outline & do not break zero-tail, while history({ id }) still reads day-pulse", async () => {
+    let outline1 = "";
+    let dayPulseId = "";
+    let historyReadText = "";
+    let sentPulse = false;
+    const { session, seen } = await createHost({
+      beforeExtensions: [
+        (pi) => {
+          pi.on("turn_end", (event) => {
+            if (sentPulse) return undefined;
+            sentPulse = true;
+            return {
+              entries: [
+                ...event.entries,
+                {
+                  type: "custom_message",
+                  customType: "note-context/continue",
+                  content: "[note-context] legacy rollover continuation",
+                  display: true,
+                },
+                {
+                  type: "custom_message",
+                  customType: "note-context/reminder",
+                  content: "[note-context] legacy reminder noise",
+                  display: true,
+                },
+                {
+                  type: "custom_message",
+                  customType: "day-pulse",
+                  content: "<day_pulse_tick>Thu 2026-12-03 18:23 GMT+8</day_pulse_tick>",
+                  display: true,
+                },
+              ],
+            };
+          });
+        },
+      ],
+      responses: (s) => [
+        record(s, fauxAssistantMessage([fauxToolCall("dump", { size: 700 })], { stopReason: "toolUse" })),
+        record(s, fauxAssistantMessage("Work done.")),
+        record(s, fauxAssistantMessage([fauxToolCall("new_context", {})], { stopReason: "toolUse" })),
+        record(s, (ctx) => {
+          const lastTool = [...ctx.messages].reverse().find((m) => m.role === "toolResult") as any;
+          outline1 = lastTool.content.map((c: any) => c.text).join("\n");
+          const draftId = parseDraftId(outline1);
+          return fauxAssistantMessage(
+            [fauxToolCall("new_context", { draftId, sections: { Task: "Clean outline verified." } })],
+            { stopReason: "toolUse" },
+          );
+        }),
+        record(s, fauxAssistantMessage("Rolling over.")),
+        record(s, () =>
+          fauxAssistantMessage([fauxToolCall("history", { id: dayPulseId })], { stopReason: "toolUse" }),
+        ),
+        record(s, (ctx) => {
+          const lastTool = [...ctx.messages].reverse().find((m) => m.role === "toolResult") as any;
+          historyReadText = lastTool.content.map((c: any) => c.text).join("\n");
+          return fauxAssistantMessage("Verified in W2.");
+        }),
+      ],
+    });
+
+    try {
+      await session.prompt("Do work.");
+      const dpEntry = session.sessionManager
+        .getBranch()
+        .find((e) => e.type === "custom_message" && e.customType === "day-pulse");
+      expect(dpEntry).toBeDefined();
+      dayPulseId = dpEntry!.id;
+
+      await session.prompt("Roll over now.");
+      await session.waitForIdle();
+
+      expect(outline1).not.toContain("note-context/continue");
+      expect(outline1).not.toContain("note-context/reminder");
+      expect(outline1).not.toContain("day-pulse");
+      expect(outline1).not.toContain("day_pulse_tick");
+
+      const comp = session.sessionManager.getBranch().find((e) => e.type === "compaction");
+      expect(comp).toBeDefined();
+      if (comp && comp.type === "compaction") {
+        expect(comp.firstKeptEntryId).toBe(comp.id);
+      }
+
+      const w2 = seen.find((c) => JSON.stringify(c.messages).includes("Context window #2 started"))!;
+      expect(JSON.stringify(w2.messages)).toContain("[pi-curate] New context window started.");
+      expect(JSON.stringify(w2.messages)).not.toContain("[note-context]");
+      expect(historyReadText).toContain("day_pulse_tick");
+    } finally {
+      session.dispose();
+    }
+  });
+
+  test("polish #2: model-initiated preview in soft-reminder zone suppresses duplicate same-turn soft reminder without burning reminderShownForWindow", async () => {
+    const reminderContents: string[] = [];
+    const { session, seen } = await createHost({
+      curateConfig: { reminderThresholdTokens: 3_000, fallbackThresholdTokens: 50_000, minReclaimTokens: 0 },
+      extraExtensions: [
+        (pi) => {
+          pi.on("context", (event) => {
+            for (const m of event.messages) {
+              if (m.role === "custom" && m.customType === "pi-curate/reminder") {
+                const txt = typeof m.content === "string" ? m.content : "";
+                if (txt.includes("[pi-curate] A context-window rollover is due")) reminderContents.push(txt);
+              }
+            }
+            return undefined;
+          });
+        },
+      ],
+      responses: (s) => [
+        // Run 1: user message pushes usage past 3_000 soft threshold, and model proactively calls new_context() preview
+        record(s, fauxAssistantMessage([fauxToolCall("new_context", {})], { stopReason: "toolUse" })),
+        record(s, fauxAssistantMessage("Previewed, will decide later.")),
+        // Run 2: model does NOT call new_context(); soft reminder should now fire once with [pi-curate] prefix
+        record(s, fauxAssistantMessage("Continuing normal work without rolling over.")),
+        record(s, fauxAssistantMessage("Acknowledged reminder.")),
+      ],
+    });
+
+    try {
+      await session.prompt(`Inspect and preview. ${"x".repeat(16_000)}`);
+      await session.waitForIdle();
+      // No duplicate reminder should have been sent on the preview turn
+      const branchAfterT1 = session.sessionManager.getBranch();
+      expect(branchAfterT1.filter((e) => e.type === "custom_message" && e.customType === "pi-curate/reminder").length).toBe(0);
+
+      await session.prompt("Keep working.");
+      await session.waitForIdle();
+      const reminders = session.sessionManager
+        .getBranch()
+        .filter((e) => e.type === "custom_message" && e.customType === "pi-curate/reminder");
+      expect(reminders.length).toBe(1);
+      expect(reminderContents.length).toBeGreaterThanOrEqual(1);
+      expect(reminderContents[0]).toContain("[pi-curate] A context-window rollover is due");
+      expect(reminderContents[0]).not.toContain("[note-context]");
+      expect(seen.length).toBeGreaterThan(0);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  test("polish #3: mixed-turn codemode preview with description never appears in subsequent outline and still commits zero-tail", async () => {
+    let secondOutline = "";
+    const { session } = await createHost({
+      responses: (s) => [
+        record(s, fauxAssistantMessage([fauxToolCall("dump", { size: 700 })], { stopReason: "toolUse" })),
+        record(s, fauxAssistantMessage("Work finished.")),
+        // Mixed turn: prose + codemode preview with explicit description
+        record(
+          s,
+          fauxAssistantMessage(
+            [
+              { type: "text", text: "Let me preview the outline first." },
+              fauxToolCall("codemode", { code: "return await new_context()", description: "UNIQUE_PREVIEW_DESC_MARKER", delegateArgs: {} }),
+            ],
+            { stopReason: "toolUse" },
+          ),
+        ),
+        record(s, fauxAssistantMessage("Got first outline.")),
+        // Second preview in next turn: must NOT list UNIQUE_PREVIEW_DESC_MARKER, though prose remains
+        record(s, fauxAssistantMessage([fauxToolCall("new_context", {})], { stopReason: "toolUse" })),
+        record(s, (ctx) => {
+          const lastTool = [...ctx.messages].reverse().find((m) => m.role === "toolResult") as any;
+          secondOutline = lastTool.content.map((c: any) => c.text).join("\n");
+          const draftId = parseDraftId(secondOutline);
+          return fauxAssistantMessage(
+            [fauxToolCall("new_context", { draftId, sections: { Task: "Clean zero-tail." } })],
+            { stopReason: "toolUse" },
+          );
+        }),
+        record(s, fauxAssistantMessage("Done.")),
+        record(s, fauxAssistantMessage("In W2.")),
+      ],
+    });
+
+    try {
+      await session.prompt("Run work.");
+      await session.prompt("Preview with prose.");
+      await session.prompt("Preview again and submit.");
+      await session.waitForIdle();
+
+      expect(secondOutline).toContain("Let me preview the outline first.");
+      expect(secondOutline).not.toContain("UNIQUE_PREVIEW_DESC_MARKER");
+      const comp = session.sessionManager.getBranch().find((e) => e.type === "compaction");
+      expect(comp).toBeDefined();
+      if (comp && comp.type === "compaction") {
+        expect(comp.firstKeptEntryId).toBe(comp.id);
+      }
+    } finally {
+      session.dispose();
+    }
+  });
+
+  test("PY31 B7: aborted mixed-turn new_context never steals a later turn's business toolResult reusing the same toolCallId", async () => {
+    let draftId = "";
+    const { session, seen } = await createHost({
+      responses: (s) => [
+        record(s, fauxAssistantMessage([fauxToolCall("dump", { size: 700 })], { stopReason: "toolUse" })),
+        record(s, fauxAssistantMessage("Work done.")),
+        record(s, fauxAssistantMessage([fauxToolCall("new_context", {}, { id: "prev-1" })], { stopReason: "toolUse" })),
+        record(s, (ctx) => {
+          const lastTool = [...ctx.messages].reverse().find((m) => m.role === "toolResult") as any;
+          draftId = parseDraftId(lastTool.content.map((c: any) => c.text).join("\n"));
+          // Stream aborted after emitting prose + new_context call "slot0" (Pi does not execute tool calls on aborted)
+          return fauxAssistantMessage(
+            [
+              { type: "text", text: "PARTIAL_PAGE_PROSE" },
+              fauxToolCall("new_context", { draftId, page: 1 }, { id: "slot0" }),
+            ],
+            { stopReason: "aborted" },
+          );
+        }),
+        // Next turn: business dump reuses exact same toolCallId "slot0" and returns real payload
+        record(s, fauxAssistantMessage([fauxToolCall("dump", { size: 300 }, { id: "slot0" })], { stopReason: "toolUse" })),
+        record(s, () =>
+          fauxAssistantMessage(
+            [fauxToolCall("new_context", { draftId, sections: { Task: "Ownership preserved." } }, { id: "sub-1" })],
+            { stopReason: "toolUse" },
+          ),
+        ),
+        record(s, fauxAssistantMessage("Scheduled.")),
+        record(s, fauxAssistantMessage("Continuing in W2.")),
+      ],
+    });
+
+    try {
+      await session.prompt("Work.");
+      await session.prompt("Preview then abort.");
+      await session.prompt("Run dump and submit.");
+      await session.waitForIdle();
+
+      const w2 = seen.find((c) => JSON.stringify(c.messages).includes("Context window #2 started"))!;
+      const dumpRes = (w2.messages as any[]).find((m) => m.role === "toolResult" && m.toolName === "dump");
+      expect(dumpRes).toBeDefined();
+      const dumpText = dumpRes.content.map((c: any) => c.text ?? "").join("\n");
+      expect(dumpText).toContain("payload_word");
+      expect(dumpText).not.toContain("curation outline/receipt consumed by rollover");
+    } finally {
+      session.dispose();
+    }
+  });
+
+  test("PY31 B8: business toolResult reusing a protocol toolCallId stays listed in outline, and consumed receipt never leaks into W2 outline", async () => {
+    let outlineW1 = "";
+    let outlineW2 = "";
+    let draftId = "";
+    const { session } = await createHost({
+      responses: (s) => [
+        // Business dump uses id "shared-slot"
+        record(s, fauxAssistantMessage([fauxToolCall("dump", { size: 400 }, { id: "shared-slot" })], { stopReason: "toolUse" })),
+        record(s, fauxAssistantMessage("Dump finished.")),
+        // Mixed-turn new_context preview reuses exact same id "shared-slot"
+        record(
+          s,
+          fauxAssistantMessage(
+            [
+              { type: "text", text: "PROSE_WITH_COLLIDING_PREVIEW" },
+              fauxToolCall("new_context", {}, { id: "shared-slot" }),
+            ],
+            { stopReason: "toolUse" },
+          ),
+        ),
+        // Post-cutoff mixed codemode-wrapped paginate so its consumed receipt stays in W2 tail
+        record(s, (ctx) => {
+          const lastTool = [...ctx.messages].reverse().find((m) => m.role === "toolResult") as any;
+          outlineW1 = lastTool.content.map((c: any) => c.text).join("\n");
+          draftId = parseDraftId(outlineW1);
+          return fauxAssistantMessage(
+            [
+              { type: "text", text: "POST_CUT_MIXED_NOTE" },
+              fauxToolCall("codemode", { code: "return await new_context({ draftId, page: 1 })", description: "SHOULD_NOT_LEAK_W2", delegateArgs: { draftId, page: 1 } }),
+            ],
+            { stopReason: "toolUse" },
+          );
+        }),
+        record(s, () =>
+          fauxAssistantMessage(
+            [fauxToolCall("new_context", { draftId, sections: { Task: "Carry to W2." } })],
+            { stopReason: "toolUse" },
+          ),
+        ),
+        record(s, fauxAssistantMessage("Scheduled.")),
+        // In W2, preview again and verify consumed codemode receipt is omitted from W2 outline
+        record(s, fauxAssistantMessage([fauxToolCall("new_context", { userRequested: true })], { stopReason: "toolUse" })),
+        record(s, (ctx) => {
+          const lastTool = [...ctx.messages].reverse().find((m) => m.role === "toolResult") as any;
+          outlineW2 = lastTool.content.map((c: any) => c.text).join("\n");
+          return fauxAssistantMessage("Checked W2 outline.");
+        }),
+      ],
+    });
+
+    try {
+      await session.prompt("Run dump.");
+      await session.prompt("Collide and rollover.");
+      await session.waitForIdle();
+
+      expect(outlineW1).toContain("dump:");
+      expect(outlineW1).not.toContain("new_context:");
+      expect(outlineW2).toContain("POST_CUT_MIXED_NOTE");
+      expect(outlineW2).not.toContain("SHOULD_NOT_LEAK_W2");
+      expect(outlineW2).not.toContain("curation outline/receipt consumed by rollover");
+    } finally {
+      session.dispose();
+    }
+  });
+
+  test("PY31 INC1: same-batch agent_before_settle custom_message in excludeCustomTypes is not reordered into W2", async () => {
+    let draftId = "";
+    let emitExcludedBoundary = false;
+    const { session, seen } = await createHost({
+      curateConfig: { excludeCustomTypes: ["day-pulse", "build-status"] },
+      beforeExtensions: [
+        (pi) => {
+          pi.on("agent_before_settle", (event) => {
+            if (!emitExcludedBoundary) return undefined;
+            emitExcludedBoundary = false;
+            return {
+              entries: [
+                ...event.entries,
+                { type: "custom_message", customType: "build-status", content: "EXCLUDED_BOUNDARY_HEARTBEAT", display: true },
+              ],
+            };
+          });
+        },
+      ],
+      responses: (s) => [
+        record(s, fauxAssistantMessage([fauxToolCall("dump", { size: 700 })], { stopReason: "toolUse" })),
+        record(s, fauxAssistantMessage("Done.")),
+        record(s, fauxAssistantMessage([fauxToolCall("new_context", {})], { stopReason: "toolUse" })),
+        record(s, (ctx) => {
+          const lastTool = [...ctx.messages].reverse().find((m) => m.role === "toolResult") as any;
+          draftId = parseDraftId(lastTool.content.map((c: any) => c.text).join("\n"));
+          emitExcludedBoundary = true;
+          return fauxAssistantMessage(
+            [fauxToolCall("new_context", { draftId, sections: { Task: "Exclude boundary heartbeat." } })],
+            { stopReason: "toolUse" },
+          );
+        }),
+        record(s, fauxAssistantMessage("Scheduled.")),
+        record(s, fauxAssistantMessage("In W2.")),
+      ],
+    });
+
+    try {
+      await session.prompt("Work.");
+      await session.prompt("Roll over.");
+      await session.waitForIdle();
+
+      const w2 = seen.find((c) => JSON.stringify(c.messages).includes("Context window #2 started"))!;
+      expect(JSON.stringify(w2.messages)).not.toContain("EXCLUDED_BOUNDARY_HEARTBEAT");
+    } finally {
+      session.dispose();
+    }
   });
 });

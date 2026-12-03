@@ -4,11 +4,12 @@ import { collectContextEdits, cutAt, effectiveContextMessages } from "./gate.ts"
 export const CURATE_DETAILS_KIND = "pi-curate/rollover";
 export const LEGACY_NOTE_CONTEXT_KIND = "note-context/rollover";
 export const LEGACY_NOTEBOOK_ENTRY_TYPE = "note-context/notebook";
+export const NEW_CONTEXT_TOOL_NAME = "new_context";
 export const HISTORY_TOOL_NAME = "history";
 
 export type HistoryRole = "user" | "assistant" | "tool" | "compaction" | "branch_summary" | "notebook" | "bash" | "custom";
 
-const PROTOCOL_CUSTOM_TYPES = new Set([
+export const PROTOCOL_CUSTOM_TYPES: ReadonlySet<string> = new Set([
   "pi-curate/reminder",
   "pi-curate/maintenance",
   "pi-curate/idle-tidy",

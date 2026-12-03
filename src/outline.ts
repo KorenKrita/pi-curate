@@ -26,9 +26,12 @@ import {
   extractCodemodeFactsSummary,
   extractImages,
   HISTORY_TOOL_NAME,
+  NEW_CONTEXT_TOOL_NAME,
   pickToolResultDescription,
   type ToolCallMeta,
 } from "./history.ts";
+
+export const CONSUMED_RECEIPT_TEXT = "[pi-curate] (curation outline/receipt consumed by rollover)";
 
 export type DraftOrigin = "model" | "user" | "reminder" | "idle_tidy" | "maintenance";
 
@@ -142,6 +145,7 @@ function buildOutlineData(
   config: CurateConfig,
   calibrationFactor: number,
   excludedEntryIds: ReadonlySet<string>,
+  excludedCallKeys: ReadonlySet<string>,
 ): { inheritedSections: HandoffSection[]; items: OutlineEntry[] } {
   const edits = collectContextEdits(context);
   const latestComp = latestCompactionEntry(context);
@@ -228,10 +232,18 @@ function buildOutlineData(
           content: string | readonly { type: string; text?: string }[];
           details?: unknown;
         };
-        if (tr.toolName === HISTORY_TOOL_NAME) continue;
         const meta = resultToCall.get(e.id);
-        if (meta) pairedCallKeys.add(`${meta.assistantEntryId}:${meta.toolCallId}`);
+        const callKey = meta ? `${meta.assistantEntryId}:${meta.toolCallId}` : null;
+        if (callKey) pairedCallKeys.add(callKey);
         const resultText = contentText(tr.content);
+        if (
+          tr.toolName === HISTORY_TOOL_NAME ||
+          tr.toolName === NEW_CONTEXT_TOOL_NAME ||
+          (callKey !== null && excludedCallKeys.has(callKey)) ||
+          resultText.trim() === CONSUMED_RECEIPT_TEXT
+        ) {
+          continue;
+        }
         const imgs = extractImages(tr.content);
         const cmFacts = tr.toolName === "codemode" ? extractCodemodeFactsSummary(tr.details) : { skillPaths: [] };
         const skillPaths = dedupeOrder([...(meta?.skillPaths ?? []), ...cmFacts.skillPaths]);
@@ -306,7 +318,15 @@ function buildOutlineData(
     for (const part of content) {
       if (!part || typeof part !== "object" || (part as { type?: unknown }).type !== "toolCall") continue;
       const tc = part as { id: string; name: string; arguments: unknown };
-      if (tc.name === HISTORY_TOOL_NAME || pairedCallKeys.has(`${e.id}:${tc.id}`)) continue;
+      const callKey = `${e.id}:${tc.id}`;
+      if (
+        tc.name === HISTORY_TOOL_NAME ||
+        tc.name === NEW_CONTEXT_TOOL_NAME ||
+        excludedCallKeys.has(callKey) ||
+        pairedCallKeys.has(callKey)
+      ) {
+        continue;
+      }
       let argsJson = "{}";
       try {
         argsJson = JSON.stringify(tc.arguments);
@@ -380,9 +400,11 @@ export function buildOutlineDraft(params: {
   calibrationFactor?: number;
   calibrated?: boolean;
   excludedEntryIds?: ReadonlySet<string>;
+  excludedCallKeys?: ReadonlySet<string>;
 }): OutlineDraft {
   const factor = params.calibrationFactor ?? 1;
   const excluded = params.excludedEntryIds ?? new Set<string>();
+  const excludedKeys = params.excludedCallKeys ?? new Set<string>();
   const { inheritedSections, items } = buildOutlineData(
     params.branch,
     params.context,
@@ -390,6 +412,7 @@ export function buildOutlineDraft(params: {
     params.config,
     factor,
     excluded,
+    excludedKeys,
   );
   const inheritedSectionByName = new Map<string, HandoffSection>();
   for (const s of inheritedSections) inheritedSectionByName.set(s.name, s);

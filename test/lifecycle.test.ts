@@ -86,8 +86,8 @@ async function createLifecycleHost(opts: {
 
   let sessionRef: any = null;
   const extra: ExtensionFactory = (pi) => {
-    pi.events.on("pi-note-context:busy", () => busyEvents.push("busy"));
-    pi.events.on("pi-note-context:idle", () => busyEvents.push("idle"));
+    pi.events.on("pi-curate:busy", () => busyEvents.push("busy"));
+    pi.events.on("pi-curate:idle", () => busyEvents.push("idle"));
     if (opts.codemodeVars) {
       pi.events.on("pi-codemode:query-vars-sync", (payload: unknown) => {
         if (payload && typeof payload === "object") {

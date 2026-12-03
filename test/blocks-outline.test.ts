@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { fitHandoffToBudget, renderHandoffSummary } from "../src/blocks.ts";
-import { DEFAULT_CONFIG } from "../src/config.ts";
+import { DEFAULT_CONFIG, parseConfig } from "../src/config.ts";
 import { computeSameModelCalibration, estimateTextTokens } from "../src/gate.ts";
 import { indexBranch, searchHistory } from "../src/history.ts";
 import { resolveThresholds } from "../src/maintenance.ts";
@@ -370,5 +370,14 @@ describe("blocks, multi-script estimator, provenance, calibration, and regressio
     expect(renderHandoffSummary({ window: 2, previousWindow: 1, reason: "model", curated: true, sections: [], items: [] })).toContain(
       "No sections or items carried forward",
     );
+  });
+
+  test("parseConfig defaults excludeCustomTypes to ['day-pulse'] and allows explicit override or empty array", () => {
+    expect(parseConfig({}).excludeCustomTypes).toEqual(["day-pulse"]);
+    expect(parseConfig({ excludeCustomTypes: [] }).excludeCustomTypes).toEqual([]);
+    expect(parseConfig({ excludeCustomTypes: ["day-pulse", "custom-heartbeat", "  ", 123] }).excludeCustomTypes).toEqual([
+      "day-pulse",
+      "custom-heartbeat",
+    ]);
   });
 });

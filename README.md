@@ -40,6 +40,7 @@ Optional `~/.pi/agent/pi-curate.json`:
   "idleTidyEnabled": true,
   "idleTidyAfterMinutes": 25,
   "idleTidyMinContextTokens": 250000,
-  "idleTidyMinReclaimTokens": 180000
+  "idleTidyMinReclaimTokens": 180000,
+  "excludeCustomTypes": ["day-pulse"]
 }
 ```

@@ -4,8 +4,8 @@ export const IDLE_TIDY_CUSTOM_TYPE = "pi-curate/idle-tidy";
 
 export function idleTidyText(outlineText: string): string {
   return [
-    "[note-context] Idle context tidy: this session has been idle with enough reclaimable context to roll over cleanly.",
-    "Review the outline below and call new_context({ draftId, keep?, blocks? }) if a fresh window is worthwhile, or simply end your turn if no rollover is needed.",
+    "[pi-curate] Idle context tidy: this session has been idle with enough reclaimable context to roll over cleanly.",
+    "Review the outline below and call new_context({ draftId, keepSections?, sections?, keep?, items? }) if a fresh window is worthwhile, or simply end your turn if no rollover is needed.",
     "This is housekeeping, not a new user task: do not resume unrelated work or execute prior next steps.",
     "",
     outlineText,

@@ -32,6 +32,8 @@ export interface CurateConfig {
   /** Minimum estimated net reclaimable tokens before idle tidy can fire. */
   idleTidyMinReclaimTokens: number;
   externalCompactionModels: string[];
+  /** Non-business custom_message customTypes (e.g. heartbeat/status extensions) excluded from outlines and tail preservation. */
+  excludeCustomTypes: string[];
 }
 
 export const DEFAULT_CONFIG: CurateConfig = {
@@ -52,6 +54,7 @@ export const DEFAULT_CONFIG: CurateConfig = {
   idleTidyMinContextTokens: 250_000,
   idleTidyMinReclaimTokens: 180_000,
   externalCompactionModels: [],
+  excludeCustomTypes: ["day-pulse"],
 };
 
 export function agentDirOf(env: NodeJS.ProcessEnv = process.env): string {
@@ -116,6 +119,9 @@ export function parseConfig(raw: unknown): CurateConfig {
     externalCompactionModels: Array.isArray(r["externalCompactionModels"])
       ? r["externalCompactionModels"].filter((x): x is string => typeof x === "string")
       : [],
+    excludeCustomTypes: Array.isArray(r["excludeCustomTypes"])
+      ? r["excludeCustomTypes"].filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+      : [...DEFAULT_CONFIG.excludeCustomTypes],
   };
 }
 

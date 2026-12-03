@@ -32,6 +32,8 @@ import {
   CURATE_DETAILS_KIND,
   currentWindow,
   HISTORY_TOOL_NAME,
+  NEW_CONTEXT_TOOL_NAME,
+  PROTOCOL_CUSTOM_TYPES,
   indexBranch,
   listHistory,
   readHistory,
@@ -53,6 +55,7 @@ import {
 import {
   buildOutlineDraft,
   computeCoveredFingerprint,
+  CONSUMED_RECEIPT_TEXT,
   latestCompactionEntry,
   renderOutlinePage,
   validateAndMaterialize,
@@ -60,25 +63,17 @@ import {
   type OutlineDraft,
 } from "./outline.ts";
 
-export const NEW_CONTEXT_TOOL_NAME = "new_context";
+export { NEW_CONTEXT_TOOL_NAME };
 export const CONTINUE_CUSTOM_TYPE = "pi-curate/continue";
 export const TIDY_CONTINUE_CUSTOM_TYPE = "pi-curate/tidy-continue";
 export const REMINDER_CUSTOM_TYPE = "pi-curate/reminder";
 export const MAINTENANCE_CUSTOM_TYPE = "pi-curate/maintenance";
 
-const PROTOCOL_CUSTOM_TYPES = new Set([
-  REMINDER_CUSTOM_TYPE,
-  MAINTENANCE_CUSTOM_TYPE,
-  IDLE_TIDY_CUSTOM_TYPE,
-  CONTINUE_CUSTOM_TYPE,
-  TIDY_CONTINUE_CUSTOM_TYPE,
-]);
-
-const SCHEDULED_CONTINUE = "[note-context] New context window started. Continue from the curated context above.";
+const SCHEDULED_CONTINUE = "[pi-curate] New context window started. Continue from the curated context above.";
 const FALLBACK_CONTINUE =
-  "[note-context] New context window started after the maintenance checkpoint. Review the fallback context above and continue.";
+  "[pi-curate] New context window started after the maintenance checkpoint. Review the fallback context above and continue.";
 const TIDY_CONTINUE =
-  "[note-context] New context window started. Idle context tidy is complete. Do not resume any work. End this run now.";
+  "[pi-curate] New context window started. Idle context tidy is complete. Do not resume any work. End this run now.";
 
 const REWRITE_ITEM_SCHEMA = Type.Object({
   id: Type.Optional(Type.String({ description: "Optional stable short item id (e.g. r2-1, diag-1)." })),
@@ -143,7 +138,7 @@ interface ScheduledRollover {
   items: CuratedItem[];
   reason: RolloverReason;
   curated: boolean;
-  protocolToolCallIds: Set<string>;
+  protocolCallKeys: Set<string>;
   scheduledAtLeafId: string | null;
 }
 
@@ -198,9 +193,10 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
     const config: CurateConfig = { ...loadConfig(), ...opts.config };
     if (!config.enabled) return;
 
+    const excludedCustomTypes = new Set<string>([...PROTOCOL_CUSTOM_TYPES, ...config.excludeCustomTypes]);
     const drafts = new Map<string, OutlineDraft>();
-    const protocolCallIds = new Set<string>();
-    const activeOuterCalls = new Map<string, { toolName: string; innerNonCurate: boolean; invokedCurate: boolean }>();
+    const protocolCallKeys = new Set<string>();
+    const activeOuterCalls = new Map<string, { toolName: string; assistantEntryId: string | null; innerNonCurate: boolean; invokedCurate: boolean }>();
     const idleTidy = new IdleTidy(config.idleTidyEnabled, config.idleTidyAfterMinutes * 60_000, opts.scheduleIdle);
 
     let scheduled: ScheduledRollover | null = null;
@@ -212,14 +208,35 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
     let runAborted = false;
     let lastBusy = false;
     let sawUnpersistedSystemAugment = false;
+    let previewedThisRun = false;
 
-    /** All protocol toolCallIds including currently-running outer codemode wrappers invoking only new_context (fixes B4). */
-    function effectiveProtocolCallIds(): Set<string> {
-      const ids = new Set(protocolCallIds);
-      for (const [id, outer] of activeOuterCalls) {
-        if (outer.invokedCurate && !outer.innerNonCurate) ids.add(id);
+    /** Locate the nearest assistant entry on the branch owning a given toolCallId. */
+    function findOwningAssistantId(branch: readonly SessionEntry[], toolCallId: string): string | null {
+      for (let i = branch.length - 1; i >= 0; i--) {
+        const e = branch[i]!;
+        if (e.type !== "message" || e.message.role !== "assistant") continue;
+        for (const p of e.message.content) {
+          if (p.type === "toolCall" && p.id === toolCallId) return e.id;
+        }
       }
-      return ids;
+      return null;
+    }
+
+    function recordProtocolCall(branch: readonly SessionEntry[], toolCallId: string, assistantEntryId?: string | null): void {
+      const owner = assistantEntryId ?? findOwningAssistantId(branch, toolCallId);
+      if (owner) protocolCallKeys.add(`${owner}:${toolCallId}`);
+    }
+
+    /** All protocol call keys (`assistantEntryId:toolCallId`) including currently-running pure new_context codemode wrappers. */
+    function effectiveProtocolCallKeys(branch: readonly SessionEntry[]): Set<string> {
+      const keys = new Set(protocolCallKeys);
+      for (const [id, outer] of activeOuterCalls) {
+        if (outer.invokedCurate && !outer.innerNonCurate) {
+          const owner = outer.assistantEntryId ?? findOwningAssistantId(branch, id);
+          if (owner) keys.add(`${owner}:${id}`);
+        }
+      }
+      return keys;
     }
 
     const sessionIdOf = (ctx: ExtensionContext): string => ctx.sessionManager.getSessionId?.() ?? "session";
@@ -235,7 +252,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         maintenance.kind === "requested";
       if (busy === lastBusy) return;
       lastBusy = busy;
-      pi.events?.emit?.(busy ? "pi-note-context:busy" : "pi-note-context:idle", undefined);
+      pi.events?.emit?.(busy ? "pi-curate:busy" : "pi-curate:idle", undefined);
     }
 
     function dropDraftsByOrigin(origin: DraftOrigin): void {
@@ -246,11 +263,12 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
 
     function clearWindowTransientState(keepTidyContinuation: TidyContinuationScope | null = null): void {
       drafts.clear();
-      protocolCallIds.clear();
+      protocolCallKeys.clear();
       scheduled = null;
       proposal = null;
       maintenance = { kind: "idle" };
       tidyContinuation = keepTidyContinuation;
+      previewedThisRun = false;
       syncBusy();
     }
 
@@ -279,37 +297,55 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       return Boolean(id && config.externalCompactionModels.includes(id));
     }
 
-    function isPureProtocolAssistant(e: SessionEntry, callIds: ReadonlySet<string>): boolean {
+    function isProtocolCall(assistantEntryId: string, tc: { id: string; name: string }, callKeys: ReadonlySet<string>): boolean {
+      return tc.name === NEW_CONTEXT_TOOL_NAME || callKeys.has(`${assistantEntryId}:${tc.id}`);
+    }
+
+    function isPureProtocolAssistant(e: SessionEntry, callKeys: ReadonlySet<string>): boolean {
       if (e.type !== "message" || e.message.role !== "assistant") return false;
       const toolCalls = e.message.content.filter(
         (p): p is Extract<(typeof e.message.content)[number], { type: "toolCall" }> => p.type === "toolCall",
       );
       if (toolCalls.length === 0) return false;
-      const allProtocol = toolCalls.every((tc) => callIds.has(tc.id));
+      const allProtocol = toolCalls.every((tc) => isProtocolCall(e.id, tc, callKeys));
       const hasText = e.message.content.some((p) => p.type === "text" && p.text.trim().length > 0);
       return allProtocol && !hasText;
     }
 
     /** Collect IDs of protocol-only entries already in context so the outline does not list its own housekeeping turns. */
-    function collectProtocolEntryIds(context: readonly SessionEntry[], callIds: ReadonlySet<string>): Set<string> {
+    function collectProtocolEntryIds(
+      branch: readonly SessionEntry[],
+      context: readonly SessionEntry[],
+      callKeys: ReadonlySet<string>,
+      existingEdits?: ReadonlyMap<string, { content: unknown } | null>,
+    ): Set<string> {
+      const edits = existingEdits ?? collectContextEdits(context);
+      const resultToCall = buildResultToCallMap(branch, edits);
       const excluded = new Set<string>();
-      const pureAssistantCallIds = new Set<string>();
+      const pureAssistantIds = new Set<string>();
       for (const e of context) {
-        if (e.type === "custom_message" && PROTOCOL_CUSTOM_TYPES.has(e.customType)) {
+        if (e.type === "custom_message" && excludedCustomTypes.has(e.customType)) {
           excluded.add(e.id);
           continue;
         }
-        if (isPureProtocolAssistant(e, callIds)) {
+        if (isPureProtocolAssistant(e, callKeys)) {
           excluded.add(e.id);
-          if (e.type === "message" && e.message.role === "assistant") {
-            for (const p of e.message.content) {
-              if (p.type === "toolCall") pureAssistantCallIds.add(p.id);
+          pureAssistantIds.add(e.id);
+          continue;
+        }
+        if (e.type === "message" && e.message.role === "toolResult") {
+          const meta = resultToCall.get(e.id);
+          if (meta) {
+            if (
+              pureAssistantIds.has(meta.assistantEntryId) ||
+              meta.toolName === NEW_CONTEXT_TOOL_NAME ||
+              callKeys.has(`${meta.assistantEntryId}:${meta.toolCallId}`)
+            ) {
+              excluded.add(e.id);
             }
+          } else if (e.message.toolName === NEW_CONTEXT_TOOL_NAME) {
+            excluded.add(e.id);
           }
-          continue;
-        }
-        if (e.type === "message" && e.message.role === "toolResult" && pureAssistantCallIds.has(e.message.toolCallId)) {
-          excluded.add(e.id);
         }
       }
       return excluded;
@@ -338,7 +374,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       branch: readonly SessionEntry[],
       context: readonly SessionEntry[],
       snapshotCutoffId: string | null,
-      callIds: ReadonlySet<string>,
+      callKeys: ReadonlySet<string>,
       boundaryDrafts: readonly SessionBoundaryDraft[],
       scheduledAtLeafId: string | null,
     ): { firstKeptEntryId: string | null; cleanupEdits: ContextEditEntryDraft[] } {
@@ -350,7 +386,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       }
 
       const edits = collectContextEdits(context, boundaryDrafts);
-      const pureProtocolEntryIds = collectProtocolEntryIds(context.slice(afterStart), callIds);
+      const pureProtocolEntryIds = collectProtocolEntryIds(branch, context.slice(afterStart), callKeys, edits);
       const schedIdx = scheduledAtLeafId ? context.findIndex((e) => e.id === scheduledAtLeafId) : -1;
 
       let firstNewBizIdx = -1;
@@ -391,37 +427,35 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       }
 
       const firstKeptEntryId = context[cutIdx]!.id;
-      const cleanupEdits = buildProtocolCleanupEdits(context, cutIdx, callIds, edits);
+      const cleanupEdits = buildProtocolCleanupEdits(branch, context, cutIdx, callKeys, edits);
       return { firstKeptEntryId, cleanupEdits };
     }
 
     function buildProtocolCleanupEdits(
+      branch: readonly SessionEntry[],
       context: readonly SessionEntry[],
       cutIdx: number,
-      callIds: ReadonlySet<string>,
+      callKeys: ReadonlySet<string>,
       existingEdits: ReadonlyMap<string, { content: unknown } | null>,
     ): ContextEditEntryDraft[] {
       const tail = context.slice(cutIdx);
       const out: ContextEditEntryDraft[] = [];
-      // Queue per toolCallId in chronological order so repeated toolCallIds across turns each pair with their own result (fixes B5).
-      const resultsByCallId = new Map<string, Array<{ idx: number; entry: SessionEntry }>>();
-      for (let i = 0; i < tail.length; i++) {
-        const e = tail[i]!;
+      // Map each tail toolResult by exact owning (assistantEntryId, toolCallId) so aborted/unexecuted calls
+      // can never steal or corrupt a later turn's toolResult that reuses the same toolCallId.
+      const resultToCall = buildResultToCallMap(branch, existingEdits);
+      const resultsByOwnerKey = new Map<string, SessionEntry[]>();
+      for (const e of tail) {
         if (e.type === "message" && e.message.role === "toolResult") {
-          const q = resultsByCallId.get(e.message.toolCallId) ?? [];
-          q.push({ idx: i, entry: e });
-          resultsByCallId.set(e.message.toolCallId, q);
+          const meta = resultToCall.get(e.id);
+          if (!meta) continue;
+          const key = `${meta.assistantEntryId}:${meta.toolCallId}`;
+          const list = resultsByOwnerKey.get(key) ?? [];
+          list.push(e);
+          resultsByOwnerKey.set(key, list);
         }
       }
-      const takeNextResult = (toolCallId: string, afterIdx: number): SessionEntry | undefined => {
-        const q = resultsByCallId.get(toolCallId);
-        if (!q) return undefined;
-        while (q.length > 0 && q[0]!.idx <= afterIdx) q.shift();
-        return q.shift()?.entry;
-      };
 
-      for (let i = 0; i < tail.length; i++) {
-        const e = tail[i]!;
+      for (const e of tail) {
         if (existingEdits.get(e.id) === null) continue;
         if (
           e.type === "custom_message" &&
@@ -432,12 +466,12 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
           out.push({ type: "context_edit", targetId: e.id, replacement: null });
           continue;
         }
-        if (callIds.size === 0 || e.type !== "message" || e.message.role !== "assistant") continue;
+        if (e.type !== "message" || e.message.role !== "assistant") continue;
         const toolCalls = e.message.content.filter(
           (p): p is Extract<(typeof e.message.content)[number], { type: "toolCall" }> => p.type === "toolCall",
         );
         if (toolCalls.length === 0) continue;
-        const matched = toolCalls.filter((tc) => callIds.has(tc.id));
+        const matched = toolCalls.filter((tc) => isProtocolCall(e.id, tc, callKeys));
         if (matched.length === 0) continue;
 
         const allProtocol = matched.length === toolCalls.length;
@@ -446,20 +480,20 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         if (allProtocol && !hasText) {
           out.push({ type: "context_edit", targetId: e.id, replacement: null });
           for (const tc of toolCalls) {
-            const tr = takeNextResult(tc.id, i);
+            const tr = resultsByOwnerKey.get(`${e.id}:${tc.id}`)?.shift();
             if (tr && existingEdits.get(tr.id) !== null) {
               out.push({ type: "context_edit", targetId: tr.id, replacement: null });
             }
           }
         } else {
-          // Mixed turn (Option 11A): leave signed assistant message intact; shrink only the protocol toolResult.
+          // Mixed turn (Option 11A): leave signed assistant message intact; shrink only its own protocol toolResult.
           for (const tc of matched) {
-            const tr = takeNextResult(tc.id, i);
+            const tr = resultsByOwnerKey.get(`${e.id}:${tc.id}`)?.shift();
             if (tr && existingEdits.get(tr.id) !== null) {
               out.push({
                 type: "context_edit",
                 targetId: tr.id,
-                replacement: { content: "[pi-curate] (curation outline/receipt consumed by rollover)" },
+                replacement: { content: CONSUMED_RECEIPT_TEXT },
               });
             }
           }
@@ -515,7 +549,8 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
     ): { ok: true; draft: OutlineDraft } | { ok: false; message: string } {
       const branch = branchOf(ctx);
       const context = contextOf(ctx);
-      const excluded = collectProtocolEntryIds(context, effectiveProtocolCallIds());
+      const activeProtocolCalls = effectiveProtocolCallKeys(branch);
+      const excluded = collectProtocolEntryIds(branch, context, activeProtocolCalls);
       const cutoffId = findSnapshotCutoffId(context, excluded);
       const inherited = readInheritedState(latestCompactionEntry(context));
 
@@ -551,6 +586,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         calibrationFactor: cal.factor,
         calibrated: cal.calibrated,
         excludedEntryIds: excluded,
+        excludedCallKeys: activeProtocolCalls,
       });
 
       if (drafts.size >= 4) {
@@ -672,7 +708,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       }
       const inherited = readInheritedState(latestCompactionEntry(context));
       const edits = collectContextEdits(context, boundaryDrafts);
-      const cleanupEdits = buildProtocolCleanupEdits(context, cut.firstKeptIndex, protocolCallIds, edits);
+      const cleanupEdits = buildProtocolCleanupEdits(branch, context, cut.firstKeptIndex, protocolCallKeys, edits);
       return buildBoundaryDrafts(
         ctx,
         {
@@ -689,11 +725,12 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
     }
 
     // Track outer codemode calls wrapping new_context
-    pi.on("tool_execution_start", (event) => {
+    pi.on("tool_execution_start", (event, ctx) => {
       const parent = (event as { parentToolCallId?: string }).parentToolCallId;
       if (!parent) {
         activeOuterCalls.set(event.toolCallId, {
           toolName: event.toolName,
+          assistantEntryId: findOwningAssistantId(branchOf(ctx), event.toolCallId),
           innerNonCurate: false,
           invokedCurate: event.toolName === NEW_CONTEXT_TOOL_NAME,
         });
@@ -706,13 +743,13 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       }
     });
 
-    pi.on("tool_execution_end", (event) => {
+    pi.on("tool_execution_end", (event, ctx) => {
       const parent = (event as { parentToolCallId?: string }).parentToolCallId;
       if (!parent) {
         const outer = activeOuterCalls.get(event.toolCallId);
         activeOuterCalls.delete(event.toolCallId);
         if (outer?.invokedCurate && !outer.innerNonCurate) {
-          protocolCallIds.add(event.toolCallId);
+          recordProtocolCall(branchOf(ctx), event.toolCallId, outer.assistantEntryId);
         }
       }
     });
@@ -725,7 +762,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         "Curate and start a fresh context window. Call with no draftId to inspect the outline; pass draftId + page to paginate; pass draftId + keepSections/sections/keep/items in a standalone call to submit your two-zone handoff and schedule rollover.",
       parameters: NEW_CONTEXT_PARAMS,
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
-        protocolCallIds.add(toolCallId);
+        recordProtocolCall(branchOf(ctx), toolCallId);
         const fail = (msg: string) => {
           if (maintenance.kind === "requested") maintenance.lastError = msg;
           return {
@@ -752,6 +789,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
             drafts.delete(params.draftId);
             return fail(`${err}. Call new_context() to generate a fresh outline.`);
           }
+          previewedThisRun = true;
           return {
             content: [{ type: "text" as const, text: renderOutlinePage(draft, params.page, config) }],
             details: { status: "outline" as const, draftId: draft.draftId, page: params.page, totalPages: draft.pages.length },
@@ -797,7 +835,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
             items: validated.items,
             reason: isFallback ? "fallback" : params.userRequested ? "user" : draft.reason,
             curated: true,
-            protocolToolCallIds: effectiveProtocolCallIds(),
+            protocolCallKeys: effectiveProtocolCallKeys(branchOf(ctx)),
             scheduledAtLeafId: ctx.sessionManager.getLeafId(),
           };
           syncBusy();
@@ -829,6 +867,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
           params.userRequested ? 0 : config.minReclaimTokens,
         );
         if (!created.ok) return fail(created.message);
+        previewedThisRun = true;
 
         return {
           content: [{ type: "text" as const, text: renderOutlinePage(created.draft, 1, config) }],
@@ -954,6 +993,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
     pi.on("agent_start", async () => {
       idleTidy.agentStarted();
       runAborted = false;
+      previewedThisRun = false;
       syncBusy();
     });
 
@@ -966,8 +1006,9 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       if (config.idleTidyMinContextTokens > 0) {
         if (usage?.tokens == null || usage.tokens < config.idleTidyMinContextTokens) return false;
       }
+      const branch = branchOf(ctx);
       const context = contextOf(ctx);
-      const excluded = collectProtocolEntryIds(context, effectiveProtocolCallIds());
+      const excluded = collectProtocolEntryIds(branch, context, effectiveProtocolCallKeys(branch));
       const cutoffId = findSnapshotCutoffId(context, excluded);
       if (cutoffId === null) return false;
       const cal = computeSameModelCalibration({
@@ -1024,7 +1065,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       if (scheduled?.reason === "fallback") {
         const pending = scheduled;
         scheduled = null;
-        for (const id of protocolCallIds) pending.protocolToolCallIds.add(id);
+        for (const key of protocolCallKeys) pending.protocolCallKeys.add(key);
 
         if (runAborted || event.outcome !== "completed" || event.entries.some((e) => e.type === "compaction")) {
           maintenance = { kind: "idle" };
@@ -1053,7 +1094,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
             branchOf(ctx),
             context,
             pending.draft.snapshotCutoffId,
-            pending.protocolToolCallIds,
+            pending.protocolCallKeys,
             event.entries,
             pending.scheduledAtLeafId,
           );
@@ -1074,7 +1115,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
           const bizBefore: SessionBoundaryDraft[] = [];
           const otherBefore: SessionBoundaryDraft[] = [];
           for (const d of event.entries) {
-            if (d.type === "custom_message" && !PROTOCOL_CUSTOM_TYPES.has(d.customType)) bizBefore.push(d);
+            if (d.type === "custom_message" && !excludedCustomTypes.has(d.customType)) bizBefore.push(d);
             else otherBefore.push(d);
           }
           const [compDraft, ...restDrafts] = entries;
@@ -1150,7 +1191,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       }
 
       // Soft reminder zone
-      if (idleTidy.activeRequest !== null || reminderShownForWindow === win) return undefined;
+      if (idleTidy.activeRequest !== null || reminderShownForWindow === win || previewedThisRun) return undefined;
       const created = createLockedDraft(ctx, "reminder", "host", 0);
       if (!created.ok) return undefined;
       reminderShownForWindow = win;
@@ -1173,7 +1214,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       const pending = scheduled;
       scheduled = null;
 
-      for (const id of protocolCallIds) pending.protocolToolCallIds.add(id);
+      for (const key of protocolCallKeys) pending.protocolCallKeys.add(key);
 
       if ((runAborted || event.outcome === "aborted") && pending.reason !== "user") {
         syncBusy();
@@ -1202,7 +1243,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         branchOf(ctx),
         context,
         pending.draft.snapshotCutoffId,
-        pending.protocolToolCallIds,
+        pending.protocolCallKeys,
         event.entries,
         pending.scheduledAtLeafId,
       );
@@ -1224,7 +1265,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       const bizBefore: SessionBoundaryDraft[] = [];
       const otherBefore: SessionBoundaryDraft[] = [];
       for (const d of event.entries) {
-        if (d.type === "custom_message" && !PROTOCOL_CUSTOM_TYPES.has(d.customType)) bizBefore.push(d);
+        if (d.type === "custom_message" && !excludedCustomTypes.has(d.customType)) bizBefore.push(d);
         else otherBefore.push(d);
       }
       const [compDraft, ...restDrafts] = entries;
@@ -1308,22 +1349,22 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         if (m.customType === IDLE_TIDY_CUSTOM_TYPE) {
           const scope = m.details as { requestId?: string; window?: number } | undefined;
           if (idleTidy.activeRequest !== null && scope?.requestId === idleTidy.activeRequest && scope.window === win) continue;
-          m.content = "[note-context] (earlier idle context tidy — expired; no action required)";
+          m.content = "[pi-curate] (earlier idle context tidy — expired; no action required)";
         } else if (m.customType === TIDY_CONTINUE_CUSTOM_TYPE) {
           const scope = m.details as { requestId?: string; window?: number } | undefined;
           if (tidyContinuation !== null && scope?.requestId === tidyContinuation.requestId && scope.window === win && tidyContinuation.window === win) {
             tidyContinuation.seen = true;
             continue;
           }
-          m.content = "[note-context] (earlier idle tidy continuation — expired; no action required)";
+          m.content = "[pi-curate] (earlier idle tidy continuation — expired; no action required)";
         } else if (m.customType === REMINDER_CUSTOM_TYPE) {
           const scope = m.details as { window?: number } | undefined;
           if (scope?.window === win) continue;
-          m.content = "[note-context] (earlier rollover reminder — expired; no action required)";
+          m.content = "[pi-curate] (earlier rollover reminder — expired; no action required)";
         } else if (m.customType === MAINTENANCE_CUSTOM_TYPE) {
           const scope = m.details as { attempt?: number; window?: number } | undefined;
           if (activeAttempt !== null && scope?.attempt === activeAttempt && scope.window === win) continue;
-          m.content = `[note-context] (earlier maintenance request #${scope?.attempt ?? "?"} — completed; no action required)`;
+          m.content = `[pi-curate] (earlier maintenance request #${scope?.attempt ?? "?"} — completed; no action required)`;
         }
       }
       return undefined;

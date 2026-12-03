@@ -50,7 +50,7 @@ export const MAX_MAINTENANCE_ATTEMPTS = 2;
 
 export function reminderText(outlineText: string): string {
   return [
-    "[note-context] A context-window rollover is due. Review the outline below and call new_context({ draftId, keepSections?, sections?, keep?, items? }) in a standalone call (without unrelated prose or tools) when ready.",
+    "[pi-curate] A context-window rollover is due. Review the outline below and call new_context({ draftId, keepSections?, sections?, keep?, items? }) in a standalone call (without unrelated prose or tools) when ready.",
     "You may finish an atomic step first if needed, or submit immediately.",
     "",
     outlineText,
@@ -59,7 +59,7 @@ export function reminderText(outlineText: string): string {
 
 export function maintenanceRequestText(attempt: number, outlineText: string, priorError?: string): string {
   const head = [
-    `[note-context maintenance #${attempt}/${MAX_MAINTENANCE_ATTEMPTS}] Context pressure has reached the forced rollover zone.`,
+    `[pi-curate maintenance #${attempt}/${MAX_MAINTENANCE_ATTEMPTS}] Context pressure has reached the forced rollover zone.`,
     "Submit new_context({ draftId, keepSections?, sections?, keep?, items? }) now in a standalone call using the outline below. Do not call other tools.",
   ];
   if (priorError) head.push(`Previous submission failed: ${priorError}`);
