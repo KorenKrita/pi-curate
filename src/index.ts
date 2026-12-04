@@ -581,10 +581,10 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
           fallbackItems.push({
             id: e.id,
             kind: "verbatim",
-            label: `[user] ${firstLine(folded, 80)}`,
+            label: "[user]",
             body: truncateTokens(folded, fbCap, "\n… (truncated under mechanical fallback; use history({ id }) for full text)"),
             sources: [e.id],
-            window: win + 1,
+            window: win,
             ...(imgs > 0 ? { imageCount: imgs } : {}),
             userCarry: true,
           });

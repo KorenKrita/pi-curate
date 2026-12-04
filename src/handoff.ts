@@ -63,15 +63,23 @@ export function isHumanUserEntry(e: SessionEntry): boolean {
   return Boolean(txt.trim()) || entryImages(e).length > 0;
 }
 
+function verbatimRoleLabel(label: string): string {
+  return label.match(/^\[[^\]]+\]/)?.[0] ?? label;
+}
+
 export function normalizeInheritedItem(it: CuratedItem, legacyCarry: boolean): CuratedItem {
   const sources = Array.isArray(it.sources) ? it.sources : [];
   const inferredCarry =
     legacyCarry &&
     it.userCarry === undefined &&
     it.kind === "verbatim" &&
-    it.label.startsWith("[user] ") &&
+    (it.label === "[user]" || it.label.startsWith("[user] ")) &&
     !isMachineUserText(it.body);
-  return inferredCarry || !Array.isArray(it.sources) ? { ...it, sources, ...(inferredCarry ? { userCarry: true } : {}) } : it;
+  const label = it.kind === "verbatim" ? verbatimRoleLabel(it.label) : it.label;
+  if (inferredCarry || !Array.isArray(it.sources) || label !== it.label) {
+    return { ...it, label, sources, ...(inferredCarry ? { userCarry: true } : {}) };
+  }
+  return it;
 }
 
 export function agentDirOf(env: NodeJS.ProcessEnv = process.env): string {
@@ -652,7 +660,7 @@ export function buildHandoff(params: {
     const seenUnbackedInh = new Set<string>();
     let earliestPoolIdx = Infinity;
     let earliestTargetId: string | null = null;
-    let earliestWindow = nextWin;
+    let earliestWindow = params.window;
 
     for (const rawT of rawTargets) {
       const t = typeof rawT === "string" ? rawT.trim() : "";
@@ -675,7 +683,7 @@ export function buildHandoff(params: {
           if (r.target.poolIdx < earliestPoolIdx) {
             earliestPoolIdx = r.target.poolIdx;
             earliestTargetId = tid;
-            earliestWindow = r.target.kind === "inherited" ? r.target.item.window : nextWin;
+            earliestWindow = r.target.kind === "inherited" ? r.target.item.window : params.window;
           }
         }
 
@@ -792,7 +800,7 @@ export function buildHandoff(params: {
       sources: uniqueSources,
       totalImgs,
       userCarry: false,
-      window: nextWin,
+      window: params.window,
     });
   }
 
@@ -818,10 +826,10 @@ export function buildHandoff(params: {
         emitItem({
           id: h.e.id,
           kind: "verbatim",
-          label: `[${h.role}] ${firstLine(h.foldedText, 80)}`,
+          label: `[${h.role}]`,
           body: truncateTokens(body, maxKeepItemTokens, "\n… (truncated under forced rollover; use history({ id }) for full text)"),
           sources: [...new Set([owner?.id, h.e.id].filter((id): id is string => Boolean(id)))],
-          window: nextWin,
+          window: params.window,
           ...(imgs > 0 ? { imageCount: imgs } : {}),
           ...(userCarry ? { userCarry: true } : {}),
         });
@@ -839,10 +847,10 @@ export function buildHandoff(params: {
     emitItem({
       id: h.e.id,
       kind: "verbatim",
-      label: `[${h.role}] ${firstLine(h.foldedText, 80)}`,
+      label: `[${h.role}]`,
       body: truncateTokens(body, hardKeepCap, "\n… (truncated; use history({ id }) for full text)"),
       sources: [...new Set([owner?.id, h.e.id].filter((id): id is string => Boolean(id)))],
-      window: nextWin,
+      window: params.window,
       ...(imgs > 0 ? { imageCount: imgs } : {}),
       ...(userCarry ? { userCarry: true } : {}),
     });
@@ -920,7 +928,7 @@ export function buildHandoff(params: {
       id = rw.explicitId;
     } else {
       do {
-        id = `w${nextWin}-item-${seq++}`;
+        id = `w${params.window}-item-${seq++}`;
       } while (seen.has(id) || reservedExplicitIds.has(id));
     }
     seen.add(id);
@@ -1009,7 +1017,9 @@ export function renderSummary(i: {
       const carry = it.userCarry ? (it.kind === "rewrite" ? " carry=user note=model" : " carry=user") : "";
       const refs = it.sources.length ? ` [history: ${it.sources.join(", ")}]` : "";
       const img = it.imageCount ? ` [${it.imageCount} image(s) via history({ id })]` : "";
-      out.push(`### [item id=${it.id} kind=${it.kind}${carry} window=#${it.window}] ${it.label}${refs}${img}`, it.body);
+      const displayLabel = it.kind === "verbatim" ? verbatimRoleLabel(it.label) : it.label;
+      const labelPart = displayLabel ? ` ${displayLabel}` : "";
+      out.push(`### [item id=${it.id} kind=${it.kind}${carry} window=#${it.window}]${labelPart}${refs}${img}`, it.body);
     }
   }
   if (i.codemodeVarsLine) out.push("", "## Codemode VM Snapshot", i.codemodeVarsLine);

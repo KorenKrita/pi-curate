@@ -20,7 +20,7 @@ import {
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { buildHandoff,
-  CURATE_KIND, DEFAULT_CONFIG, firstLine, fitItemsAndRender, queryHistory, resolveThresholds } from "../src/handoff.ts";
+  CURATE_KIND, DEFAULT_CONFIG, firstLine, fitItemsAndRender, queryHistory, renderSummary, resolveThresholds } from "../src/handoff.ts";
 import { createPiCurateExtension, type ScheduleIdle } from "../src/index.ts";
 
 const TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -224,12 +224,12 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       keep: ["1.B吧  别做复杂逻辑", "COMMIT_OK_abc1234", "PATCH_RECEIPT_987"],
       rewrites: [
         { label: "Auto First", body: "A", anchors: ["u-1"] },
-        { id: "w2-item-1", label: "Explicit Second", body: "E", anchors: ["u-1"] },
+        { id: "w1-item-1", label: "Explicit Second", body: "E", anchors: ["u-1"] },
       ],
     });
     expect(ok.ok).toBe(true);
     if (ok.ok) {
-      expect(ok.items.map((i) => i.id)).toEqual(["u-1", "t-1", "t-cm-edit", "w2-item-2", "w2-item-1"]);
+      expect(ok.items.map((i) => i.id)).toEqual(["u-1", "t-1", "t-cm-edit", "w1-item-2", "w1-item-1"]);
     }
 
     expect(buildHandoff({ window: 1, reason: "model", context, excludeTypes: [], excludeEntryId: "a-cur", maxHandoffTokens: 32_000, keep: ["staging rollback plan"] }).ok).toBe(false);
@@ -496,14 +496,14 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
     if (!built.ok) return;
 
     const expItem = built.items.find((i) => i.id === "u-exp")!;
-    expect(expItem.label).toContain("能把我们代码量砍到只剩十分之一而维持功能不变么");
+    expect(expItem.label).toBe("[user]");
     expect(expItem.body).toContain("[skill: be-superintelligent, move-37]");
     expect(expItem.body).toContain("[skill: move-37]");
     expect(expItem.body).toContain("能把我们代码量砍到只剩十分之一而维持功能不变么");
     expect(expItem.body).not.toContain("Huge skill instructions");
 
     const onlyItem = built.items.find((i) => i.id === "u-only")!;
-    expect(onlyItem.label).toBe("[user] [skill: review]");
+    expect(onlyItem.label).toBe("[user]");
     expect(onlyItem.body).toBe("[skill: review]");
 
     const codeItem = built.items.find((i) => i.id === "a-code")!;
@@ -1322,9 +1322,9 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
         { id: "rw-tail", label: "Work note", body: "Verified milestone.", anchors: ["Unique milestone phrase verifying timeline"] },
       ],
       replaceUserItems: [
-        // Out-of-order targets: u-cur-2 (W3) listed BEFORE inh-2 (W1) -> must land at inh-2's slot with window=1
+        // Out-of-order targets: u-cur-2 (W2) listed BEFORE inh-2 (W1) -> must land at inh-2's slot with window=1
         { id: "merged-w1", label: "Merged rule", body: "Combined second rule and turn two.", targets: ["u-cur-2", "inh-2"] },
-        // Single current-window target u-cur-1 -> must stay between inh-3 and u-cur-3 with window=3
+        // Single current-window target u-cur-1 -> must stay between inh-3 and u-cur-3 with source window=2
         { id: "rep-cur1", label: "Condensed turn one", body: "Condensed current turn one.", targets: ["u-cur-1"] },
       ],
     });
@@ -1333,8 +1333,8 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
 
     expect(built.items.map((i) => i.id)).toEqual(["inh-1", "merged-w1", "inh-3", "rep-cur1", "u-cur-3", "rw-tail"]);
     expect(built.items.find((i) => i.id === "merged-w1")!.window).toBe(1);
-    expect(built.items.find((i) => i.id === "rep-cur1")!.window).toBe(3);
-    expect(built.items.find((i) => i.id === "rw-tail")!.window).toBe(3);
+    expect(built.items.find((i) => i.id === "rep-cur1")!.window).toBe(2);
+    expect(built.items.find((i) => i.id === "rw-tail")!.window).toBe(2);
 
     // 3. Under budget eviction, oldest in-place replaced item is evicted BEFORE newer verbatim items
     const fitted = fitItemsAndRender(
@@ -1436,6 +1436,111 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       expect(oddText).not.toContain("Largest carried user items");
     } finally {
       oddHost.session.dispose();
+    }
+  });
+
+  test("verbatim headers omit duplicated body text (including legacy inherited items) and CuratedItem.window matches history() source window", async () => {
+    const comp2 = mkEntry({
+      id: "comp-2",
+      type: "compaction",
+      summary: "prev",
+      firstKeptEntryId: "comp-2",
+      tokensBefore: 10_000,
+      details: {
+        kind: CURATE_KIND,
+        version: 1,
+        carryVersion: 2,
+        window: 2,
+        reason: "user",
+        curated: true,
+        sections: [{ name: "Refs", body: "old ref from W2", window: 2 }],
+        items: [
+          // Legacy-style verbatim item with repeated body text in label
+          { id: "inh-old", kind: "verbatim", label: "[user] Legacy duplicated header text", body: "Legacy duplicated header text", sources: ["orig-w1"], window: 1, userCarry: true },
+        ],
+      },
+    });
+    const uW2 = mkEntry({ id: "u-w2", type: "message", message: { role: "user", content: "Unique W2 user prompt body", timestamp: 1 } });
+    const aW2 = mkEntry({ id: "a-w2", type: "message", message: { role: "assistant", content: [{ type: "text", text: "Unique W2 assistant conclusion for rewrite." }], timestamp: 2 } });
+    const branch = [comp2, uW2, aW2];
+
+    const built = buildHandoff({
+      window: 2,
+      reason: "user",
+      context: branch,
+      branch,
+      excludeTypes: [],
+      maxHandoffTokens: 32_000,
+      keepSections: ["Refs"],
+      sections: { Task: "New task for W3" },
+      rewrites: [{ label: "W2 Summary Title", body: "Distilled W2 conclusion.", anchors: ["Unique W2 assistant conclusion"] }],
+    });
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+
+    // 1. Both inherited legacy verbatim and new verbatim strip duplicated text down to "[user]"
+    const inhItem = built.items.find((i) => i.id === "inh-old")!;
+    const newItem = built.items.find((i) => i.id === "u-w2")!;
+    const rwItem = built.items.find((i) => i.id === "w2-item-1")!;
+    expect(inhItem.label).toBe("[user]");
+    expect(newItem.label).toBe("[user]");
+    expect(rwItem.label).toBe("W2 Summary Title");
+
+    // Body text appears exactly once in rendered summary (never duplicated in the header)
+    expect(built.summary.split("Legacy duplicated header text").length - 1).toBe(1);
+    expect(built.summary.split("Unique W2 user prompt body").length - 1).toBe(1);
+    expect(built.summary).toContain("### [item id=u-w2 kind=verbatim carry=user window=#2] [user] [history: u-w2]");
+    expect(built.summary).toContain("### [item id=w2-item-1 kind=rewrite window=#2] W2 Summary Title [history: a-w2]");
+
+    // 2. CuratedItem.window aligns with history({ list: true }) source window (w2), while new section marks target window (#3)
+    const listed = queryHistory(branch, { list: true }, [], 12_000).text;
+    expect(listed).toContain("[u-w2] (w2 user)");
+    expect(newItem.window).toBe(2);
+    expect(rwItem.window).toBe(2);
+    expect(built.summary).toContain("### [section name=Refs window=#2]");
+    expect(built.summary).toContain("### [section name=Task window=#3]");
+
+    // Direct renderSummary on an un-normalized legacy verbatim item also omits duplicated header text
+    const directRendered = renderSummary({
+      window: 3,
+      previousWindow: 2,
+      reason: "user",
+      curated: true,
+      sections: [],
+      items: [{ id: "raw-leg", kind: "verbatim", label: "[user] Do not repeat me", body: "Do not repeat me", sources: ["raw-leg"], window: 1, userCarry: true }],
+      codemodeVarsLine: null,
+    });
+    expect(directRendered.split("Do not repeat me").length - 1).toBe(1);
+    expect(directRendered).toContain("### [item id=raw-leg kind=verbatim carry=user window=#1] [user] [history: raw-leg]");
+
+    // 3. Mechanical fallback also records source window and deduplicated "[user]" label
+    const fbHost = await createHost({
+      contextWindow: 8_192,
+      keepRecentTokens: 100,
+      curateConfig: { reminderThresholdTokens: 500, fallbackThresholdTokens: 900 },
+      responses: (seen) => [
+        record(seen, fauxAssistantMessage([fauxToolCall("dump", { size: 1_100, tag: "FB_DUMP_TAG" })], { stopReason: "toolUse" })),
+        record(seen, fauxAssistantMessage("Maintenance ignored #1.")),
+        record(seen, fauxAssistantMessage("Maintenance ignored #2.")),
+        record(seen, fauxAssistantMessage("After mechanical fallback.")),
+      ],
+    });
+    try {
+      await fbHost.session.prompt("FB_USER_FIRST_TURN_UNIQUE");
+      await fbHost.session.waitForIdle();
+      const comp = fbHost.sessionManager.getBranch().find((e) => e.type === "compaction");
+      expect(comp && comp.type === "compaction").toBe(true);
+      if (comp && comp.type === "compaction") {
+        const d = comp.details as { window: number; items: Array<{ id: string; label: string; window: number; body: string }> };
+        expect(d.window).toBe(2);
+        const fbUser = d.items.find((i) => i.body.includes("FB_USER_FIRST_TURN_UNIQUE"));
+        expect(fbUser).toBeDefined();
+        expect(fbUser!.label).toBe("[user]");
+        expect(fbUser!.window).toBe(1);
+        expect(comp.summary.split("FB_USER_FIRST_TURN_UNIQUE").length - 1).toBe(1);
+      }
+    } finally {
+      fbHost.session.dispose();
     }
   });
 });
