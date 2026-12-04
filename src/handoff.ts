@@ -67,6 +67,10 @@ function verbatimRoleLabel(label: string): string {
   return label.match(/^\[[^\]]+\]/)?.[0] ?? label;
 }
 
+export function trimBlankEdgeLines(text: string): string {
+  return text.replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, "");
+}
+
 export function normalizeInheritedItem(it: CuratedItem, legacyCarry: boolean): CuratedItem {
   const sources = Array.isArray(it.sources) ? it.sources : [];
   const inferredCarry =
@@ -818,7 +822,8 @@ export function buildHandoff(params: {
     seen.add(h.e.id);
     const owner = findToolOwner(effectiveContext, h.e);
     const imgs = entryImages(h.e).length;
-    const body = owner ? `${entryText(owner, { ...textOpts, maxToolArgs: 400 })}\n${h.foldedText}` : h.foldedText;
+    const rawBody = owner ? `${entryText(owner, { ...textOpts, maxToolArgs: 400 })}\n${h.foldedText}` : h.foldedText;
+    const body = trimBlankEdgeLines(rawBody);
     const bodyTokens = estimateTokens(body);
     const userCarry = h.isHumanUser ? true : undefined;
     if (maxKeepItemTokens > 0 && bodyTokens > maxKeepItemTokens) {

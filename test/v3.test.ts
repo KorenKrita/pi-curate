@@ -1543,4 +1543,61 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       fbHost.session.dispose();
     }
   });
+
+  test("rollover receipt warns against duplicate pre-rollover reply, GUIDANCE documents complete fields & exact short targets, and verbatim trims blank edge lines while preserving indentation", async () => {
+    // 1. Verbatim trims leading/trailing blank lines (e.g. Gemini thinking gap) while keeping meaningful indentation on line 1
+    const uNum = mkEntry({ id: "u-num", type: "message", message: { role: "user", content: "1", timestamp: 1 } });
+    const pulse = mkEntry({ id: "p-1", type: "custom_message", customType: "day-pulse", content: "<day_pulse_tick>\nFri 2026-12-04 21:44\n</day_pulse_tick>", display: false, details: { piKind: "heartbeat" } });
+    const uOther = mkEntry({ id: "u-other", type: "message", message: { role: "user", content: "Option 1 looks faster than option 2", timestamp: 2 } });
+    const aBlank = mkEntry({ id: "a-blank", type: "message", message: { role: "assistant", content: [{ type: "text", text: "\n\n\n\n  indented first line\nsecond line\n\n\n" }], timestamp: 3 } });
+    const branch = [uNum, pulse, uOther, aBlank];
+
+    const built = buildHandoff({
+      window: 1,
+      reason: "user",
+      context: branch,
+      branch,
+      excludeTypes: ["day-pulse"],
+      maxHandoffTokens: 32_000,
+      sections: { Task: "Verify short target exact match and blank-line trimming" },
+      keep: ["indented first line"],
+      replaceUserItems: [
+        // Exact text "1" matches u-num unambiguously even though u-other also contains "1" and a separate day-pulse sits right after u-num
+        { id: "dec-1", label: "Picked option 1", body: "User picked option 1.", targets: ["1"] },
+      ],
+    });
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    expect(built.items.find((i) => i.id === "dec-1")?.sources).toEqual(["u-num"]);
+    expect(built.items.some((i) => i.id === "u-other")).toBe(true);
+    const keptA = built.items.find((i) => i.id === "a-blank")!;
+    expect(keptA.body).toBe("  indented first line\nsecond line");
+
+    // 2. End-to-end host: GUIDANCE includes userRequested + exact-before-substring target note; scheduled receipt instructs brief turn end
+    let schedReceipt = "";
+    const host = await createHost({
+      responses: (seen) => [
+        record(seen, fauxAssistantMessage([fauxToolCall("new_context", { sections: { Task: "Test receipt" }, userRequested: true })], { stopReason: "toolUse" })),
+        record(seen, (ctx) => {
+          const lastTool = [...ctx.messages].reverse().find((m) => m.role === "toolResult") as any;
+          schedReceipt = (lastTool?.content ?? []).map((c: any) => c.text ?? "").join("\n");
+          return fauxAssistantMessage("Switching to window #2.");
+        }),
+        record(seen, fauxAssistantMessage("Now replying once in window #2.")),
+      ],
+    });
+    try {
+      await host.session.prompt("Roll over now.");
+      await host.session.waitForIdle();
+      const sysMsg = host.seen[0]?.messages.find((m) => m.role === "system") as { sections?: { pi_curate?: string } } | undefined;
+      const sysPrompt = sysMsg?.sections?.pi_curate ?? "";
+      expect(sysPrompt).toContain("userRequested");
+      expect(sysPrompt).toContain("exact full-message text -> unique substring");
+      expect(sysPrompt).toContain("<day_pulse_tick>");
+      expect(sysPrompt).toContain("After scheduling, end the turn briefly");
+      expect(schedReceipt).toContain("End this turn briefly without writing a full user reply");
+    } finally {
+      host.session.dispose();
+    }
+  });
 });
