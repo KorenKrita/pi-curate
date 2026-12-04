@@ -1,42 +1,30 @@
-# pi-curate
+# pi-curate (v3 — Content-Addressed Single-Step Rollover)
 
-**Model-curated, two-zone structured context rollovers for the Pi coding agent.**
+Minimal, model-curated structured context rollovers for Pi (`new_context` + `history`).
 
-`pi-curate` stays completely out of the way during normal work (no periodic note prompts, no message ID trailers, no background classifier, no mid-window pruning) and hands the model a compact full-window outline at rollover time so it curates exactly what carries into the next window.
+## How v3 works
 
-## Two-Zone Handoff (default 32K pure handoff budget)
+No outline preview, no `draftId`, no pagination. Because the full current window is already in front of the model, `new_context` commits in a single step using content-addressed anchors (just like `edit()`):
 
-Persisted structurally in `compaction.details` (`kind: "pi-curate/rollover"`, `version: 1`) so repeated rollovers (`W1 -> W2 -> W3`) can selectively keep, update, merge, or drop every section and evidence item without collapsing into opaque prose:
+- **`new_context({ keepSections?, sections?, keep?, rewrites?, userRequested? })`**:
+  - `keepSections`: inherited section names from the prior window to carry verbatim.
+  - `sections`: summary sections (`Task`, `State`, `Decisions`, `Next`, `Refs`, or custom names; empty string omits).
+  - `keep`: inherited item IDs or exact 10–35 char verbatim quotes from the current window to preserve verbatim (tool results automatically pair with their owning assistant call).
+  - `rewrites`: `{ id?, label, body, anchors? }` condensed milestones citing backing entries via short quotes or inherited IDs.
+  - Normal standalone submissions commit a zero-tail rollover (`firstKeptEntryId: null`), while preserving any late-arriving user/business entries.
+- **`history({ id } | { query } | { list: true }, limit?, offset?)`**: lossless cross-window inspection across the current branch; `history({ id })` re-attaches original images verbatim.
+- **`/context`**: display current window number, token usage, and effective soft/hard thresholds.
 
-1. **Zone 1 — Handoff Summary (`keepSections` / `sections`)**: canonical `Task`, `State`, `Decisions`, `Next`, `Refs` (up to 8 sections, custom names allowed; default `<= 10K` total, `<= 3K`/section).
-2. **Zone 2 — Curated Evidence (`keep` / `items`)**: verbatim short entries or single tool calls (`<= 6K` each) and condensed rewrites (`<= 3K` each) with flattened `[history: ...]` provenance pointing strictly to original transcript entry IDs.
-3. **Zero-tail by default**: when no new business messages arrive between outline preview and rollover commit, the compaction cuts cleanly with `firstKeptEntryId: null` (zero outline/submission leakage). If new user messages or late tool results arrive after the outline cutoff, they are automatically kept at the head of the new window.
-
-## Tools & Command
-
-- **`new_context`**:
-  - `new_context()` — previews a paginated outline with a locked `draftId` (does not set `busy` or roll over).
-  - `new_context({ draftId, page })` — inspects additional pages.
-  - `new_context({ draftId, keepSections?, sections?, keep?, items? })` — atomically validates and schedules rollover.
-- **`history`**:
-  - Exact ID read (`{ id, offset?, context? }`, re-attaching original image attachments when present), literal OR search (`{ query, ... }`, matching linked tool descriptions like `codemode.description`), and branch listing (`{ list: true, ... }`). Read-only compatible with legacy `note-context/notebook` and `v1` rollovers.
-- **`/context`**: displays current window, pressure thresholds, active drafts, and inherited sections/evidence.
-
-## Configuration
-
-Optional `~/.pi/agent/pi-curate.json`:
+## Config (`~/.pi/agent/pi-curate.json`)
 
 ```json
 {
+  "enabled": true,
   "maxHandoffTokens": 32000,
-  "maxSectionsTokens": 10000,
-  "maxSectionTokens": 3000,
-  "maxKeepItemTokens": 6000,
-  "maxRewriteItemTokens": 3000,
-  "maxOutlineTokens": 4000,
   "reminderThresholdTokens": 480000,
   "fallbackThresholdTokens": 840000,
   "minReclaimTokens": 120000,
+  "historyReadMaxChars": 12000,
   "idleTidyEnabled": true,
   "idleTidyAfterMinutes": 25,
   "idleTidyMinContextTokens": 250000,

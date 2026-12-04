@@ -92,7 +92,9 @@ export function estimateTokens(text: string): number {
 }
 
 export function truncateTokens(text: string, maxTokens: number, suffix = "…"): string {
+  if (maxTokens <= 0) return "";
   if (estimateTokens(text) <= maxTokens) return text;
+  if (estimateTokens(suffix) > maxTokens) return "";
   let lo = 0;
   let hi = text.length;
   while (lo < hi) {
@@ -115,19 +117,31 @@ export function resolveThresholds(physicalWindow: number, reserveTokens: number,
 export const isCurateDetails = (d: unknown): d is CurateDetails =>
   Boolean(d && typeof d === "object" && (d as { kind?: unknown }).kind === CURATE_KIND);
 
-export function extractText(content: unknown): string {
+export function isCodemodeCurateCode(args: unknown): boolean {
+  const rec = args && typeof args === "object" ? (args as { code?: unknown }) : null;
+  if (!rec || typeof rec.code !== "string") return false;
+  const trimmed = rec.code.replace(/^\s*(\/\/[^\n]*\n|\s)*/g, "");
+  return /^(?:return\s+)?(?:await\s+)?(?:tools\.)?(?:new_context|history)\s*\(/.test(trimmed);
+}
+
+export function extractText(content: unknown, opts?: { excludeCurateCalls?: boolean; maxToolArgs?: number }): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
+  const excludeCalls = opts?.excludeCurateCalls ?? false;
+  const maxArgs = opts?.maxToolArgs;
   return content
     .map((p) => {
       if (!p || typeof p !== "object") return "";
       const b = p as Record<string, unknown>;
       if (b.type === "text" && typeof b.text === "string") return b.text;
       if (b.type === "toolCall" && typeof b.name === "string") {
-        if (b.name === "new_context" || b.name === "history") return "";
         const rawArgs = JSON.stringify(b.arguments ?? {});
-        if (b.name === "codemode" && rawArgs.includes("new_context(")) return "";
-        return `[toolCall:${b.name}] ${rawArgs.slice(0, 400)}`;
+        if (excludeCalls) {
+          if (b.name === "new_context" || b.name === "history") return "";
+          if (b.name === "codemode" && isCodemodeCurateCode(b.arguments)) return "";
+        }
+        const renderedArgs = maxArgs !== undefined && rawArgs.length > maxArgs ? `${rawArgs.slice(0, maxArgs)}…` : rawArgs;
+        return `[toolCall:${b.name}] ${renderedArgs}`;
       }
       return b.type === "image" ? "[image]" : "";
     })
@@ -143,8 +157,21 @@ export function extractImages(content: unknown): ImageBlock[] {
   );
 }
 
-export const entryText = (e: SessionEntry): string =>
-  e.type === "message" ? extractText((e.message as { content?: unknown }).content) : e.type === "custom_message" ? extractText(e.content) : e.type === "compaction" ? e.summary : "";
+export const entryImages = (e: SessionEntry): ImageBlock[] =>
+  e.type === "message"
+    ? extractImages((e.message as { content?: unknown }).content)
+    : e.type === "custom_message"
+      ? extractImages(e.content)
+      : [];
+
+export const entryText = (e: SessionEntry, opts?: { excludeCurateCalls?: boolean; maxToolArgs?: number }): string =>
+  e.type === "message"
+    ? extractText((e.message as { content?: unknown }).content, opts)
+    : e.type === "custom_message"
+      ? extractText(e.content, opts)
+      : e.type === "compaction"
+        ? e.summary
+        : "";
 
 export const entryRole = (e: SessionEntry): string => {
   if (e.type !== "message") return e.type === "custom_message" ? `custom:${e.customType}` : e.type;
@@ -164,7 +191,7 @@ const firstLine = (s: string, max = 90) => {
   return l.length > max ? `${l.slice(0, max - 1)}…` : l;
 };
 
-function findOwner(entries: readonly SessionEntry[], tr: SessionEntry): SessionEntry | undefined {
+export function findToolOwner(entries: readonly SessionEntry[], tr: SessionEntry): SessionEntry | undefined {
   if (tr.type !== "message" || tr.message.role !== "toolResult") return undefined;
   const callId = (tr.message as { toolCallId?: string }).toolCallId;
   if (!callId) return undefined;
@@ -178,11 +205,24 @@ function findOwner(entries: readonly SessionEntry[], tr: SessionEntry): SessionE
   return undefined;
 }
 
+export function isCodemodeCurateResult(entries: readonly SessionEntry[], tr: SessionEntry): boolean {
+  if (tr.type !== "message" || tr.message.role !== "toolResult" || tr.message.toolName !== "codemode") return false;
+  const callId = (tr.message as { toolCallId?: string }).toolCallId;
+  const owner = findToolOwner(entries, tr);
+  if (!owner || owner.type !== "message" || owner.message.role !== "assistant" || !Array.isArray(owner.message.content)) return false;
+  const details = (tr.message as { details?: { terminalControl?: unknown } }).details;
+  if (details?.terminalControl === "new_context") return true;
+  const tc = owner.message.content.find((p) => p.type === "toolCall" && p.id === callId);
+  if (!tc || tc.type !== "toolCall" || tc.name !== "codemode") return false;
+  return isCodemodeCurateCode(tc.arguments);
+}
+
 export function buildHandoff(params: {
   window: number;
   reason: RolloverReason;
   context: readonly SessionEntry[];
   excludeTypes: readonly string[];
+  excludeEntryId?: string | null;
   maxHandoffTokens: number;
   codemodeVarsLine?: string | null;
   keepSections?: readonly string[];
@@ -193,16 +233,29 @@ export function buildHandoff(params: {
   const prev = params.context[0]?.type === "compaction" && isCurateDetails(params.context[0].details) ? params.context[0].details : null;
   const inhSec = new Map((prev?.sections ?? []).map((s) => [s.name, s]));
   const inhItem = new Map((prev?.items ?? []).map((it) => [it.id, it]));
+
+  const hasContent =
+    (params.keepSections?.length ?? 0) > 0 ||
+    Object.values(params.sections ?? {}).some((v) => String(v ?? "").trim().length > 0) ||
+    (params.keep?.length ?? 0) > 0 ||
+    (params.rewrites?.length ?? 0) > 0;
+  if (!hasContent) {
+    return { ok: false, errors: ["new_context requires at least one of keepSections, sections, keep, or rewrites (v3 is single-step; no outline preview needed)"] };
+  }
+
   const indexed = params.context
     .filter((e) => {
-      if (e.type === "compaction" || isExcludedCustom(e, params.excludeTypes)) return false;
+      if (e.type === "compaction" || e.id === params.excludeEntryId || isExcludedCustom(e, params.excludeTypes)) return false;
       if (e.type === "message") {
         const m = e.message as { role: string; toolName?: string };
-        if (m.role === "toolResult" && (m.toolName === "new_context" || m.toolName === "history")) return false;
+        if (m.role === "toolResult" && (m.toolName === "new_context" || m.toolName === "history" || isCodemodeCurateResult(params.context, e))) return false;
       }
-      return entryText(e).trim().length > 0;
+      return entryText(e, { excludeCurateCalls: true }).trim().length > 0;
     })
-    .map((e) => ({ e, role: entryRole(e), text: entryText(e), normText: norm(entryText(e)) }));
+    .map((e) => {
+      const text = entryText(e, { excludeCurateCalls: true });
+      return { e, role: entryRole(e), text, normText: norm(text) };
+    });
 
   const errors: string[] = [];
   const nextWin = params.window + 1;
@@ -241,11 +294,6 @@ export function buildHandoff(params: {
 
   const items: CuratedItem[] = [];
   const seen = new Set<string>();
-  const evidenceOf = (x: (typeof indexed)[number]) => {
-    const owner = findOwner(params.context, x.e);
-    const imgs = x.e.type === "message" ? extractImages((x.e.message as { content?: unknown }).content).length : 0;
-    return { owner, imgs, sources: [...new Set([owner?.id, x.e.id].filter((id): id is string => Boolean(id)))] };
-  };
 
   for (const raw of params.keep ?? []) {
     const r = resolve(raw, false);
@@ -259,14 +307,15 @@ export function buildHandoff(params: {
     } else if (r.kind === "entries" && !seen.has(r.hits[0]!.e.id)) {
       const h = r.hits[0]!;
       seen.add(h.e.id);
-      const { owner, imgs, sources } = evidenceOf(h);
-      const body = owner ? `${entryText(owner)}\n${h.text}` : h.text;
+      const owner = findToolOwner(params.context, h.e);
+      const imgs = entryImages(h.e).length;
+      const body = owner ? `${entryText(owner, { excludeCurateCalls: true, maxToolArgs: 400 })}\n${h.text}` : h.text;
       items.push({
         id: h.e.id,
         kind: "verbatim",
         label: `[${h.role}] ${firstLine(h.text, 80)}`,
         body: truncateTokens(body, 6_000, "\n… (truncated; use history({ id }) for full text)"),
-        sources,
+        sources: [...new Set([owner?.id, h.e.id].filter((id): id is string => Boolean(id)))],
         window: nextWin,
         ...(imgs > 0 ? { imageCount: imgs } : {}),
       });
@@ -282,26 +331,46 @@ export function buildHandoff(params: {
       continue;
     }
     const sources: string[] = [];
-    let imgs = 0;
+    const imgCountBySource = new Map<string, number>();
+    let inhFallbackImgs = 0;
     for (const a of rw.anchors ?? []) {
       const r = resolve(a, true);
       if (r.kind === "miss") errors.push(`rewrites("${label}"): anchor not found: "${a.slice(0, 60)}"`);
       else if (r.kind === "inherited") {
         sources.push(...r.item.sources);
-        imgs += r.item.imageCount ?? 0;
+        if (r.item.sources.length === 0) inhFallbackImgs += r.item.imageCount ?? 0;
+        else {
+          for (const sid of r.item.sources) {
+            const se = params.context.find((e) => e.id === sid);
+            if (se) imgCountBySource.set(sid, entryImages(se).length);
+          }
+          if ([...r.item.sources].every((sid) => !imgCountBySource.has(sid))) inhFallbackImgs += r.item.imageCount ?? 0;
+        }
       } else if (r.kind === "entries") {
         for (const h of r.hits) {
-          const ev = evidenceOf(h);
-          sources.push(...ev.sources);
-          imgs += ev.imgs;
+          const owner = findToolOwner(params.context, h.e);
+          if (owner) sources.push(owner.id);
+          sources.push(h.e.id);
+          imgCountBySource.set(h.e.id, entryImages(h.e).length);
         }
       }
     }
-    const id = (rw.id?.trim() || `w${nextWin}-item-${seq++}`).slice(0, 48);
-    if (!seen.has(id)) {
-      seen.add(id);
-      items.push({ id, kind: "rewrite", label, body: truncateTokens(body, 3_000), sources: [...new Set(sources)], window: nextWin, ...(imgs > 0 ? { imageCount: imgs } : {}) });
+    const explicitId = rw.id?.trim().slice(0, 48);
+    let id: string;
+    if (explicitId) {
+      if (seen.has(explicitId)) {
+        errors.push(`rewrites: duplicate item id "${explicitId}"`);
+        continue;
+      }
+      id = explicitId;
+    } else {
+      do {
+        id = `w${nextWin}-item-${seq++}`;
+      } while (seen.has(id));
     }
+    seen.add(id);
+    const totalImgs = [...imgCountBySource.values()].reduce((a, b) => a + b, inhFallbackImgs);
+    items.push({ id, kind: "rewrite", label, body: truncateTokens(body, 3_000), sources: [...new Set(sources)], window: nextWin, ...(totalImgs > 0 ? { imageCount: totalImgs } : {}) });
   }
 
   if (errors.length > 0) return { ok: false, errors };
@@ -328,7 +397,7 @@ export function renderSummary(i: {
   ];
   if (i.sections.length > 0) {
     out.push("", "## Handoff Summary");
-    for (const s of i.sections) out.push(`### [section name=${!i.curated && s.name.toLowerCase() === "next" ? "Prior Next" : s.name} window=#${s.window}]`, s.body);
+    for (const s of i.sections) out.push(`### [section name=${s.name} window=#${s.window}]`, s.body);
   }
   if (i.items.length > 0) {
     out.push("", "## Curated Evidence");
@@ -367,7 +436,7 @@ export function queryHistory(
     const full = entryText(t);
     const start = Math.max(0, Math.floor(params.offset ?? 0));
     const slice = full.slice(start, start + maxChars);
-    const images = t.type === "message" ? extractImages((t.message as { content?: unknown }).content) : [];
+    const images = entryImages(t);
     const more = start + maxChars < full.length ? `\n… (${full.length - start - maxChars} more chars; pass offset: ${start + maxChars})` : "";
     return { text: `[${t.id}] (${entryRole(t)})\n${slice}${more}`, images };
   }
