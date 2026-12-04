@@ -200,8 +200,15 @@ export function isExcludedCustom(e: SessionEntry, excludeTypes: readonly string[
 }
 
 const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
+const SKILL_BLOCK_RE = /^<skill\b(?=[^>]*\bname="([^"]+)")(?=[^>]*\blocation="[^"]+")[^>]*>(?:\r?\n[\s\S]*?)?\r?\n<\/skill>(?=\r?\n|$)/gm;
+
+export function foldSkillBlocks(text: string): string {
+  return text.replace(SKILL_BLOCK_RE, "[skill: $1]");
+}
+
 const firstLine = (s: string, max = 90) => {
-  const l = s.split("\n").find((x) => x.trim())?.trim() ?? "";
+  const lines = s.split("\n").map((x) => x.trim()).filter(Boolean);
+  const l = lines.find((x) => !/^\[skill: [^\]]+\]$/.test(x)) ?? lines[0] ?? "";
   return l.length > max ? `${l.slice(0, max - 1)}…` : l;
 };
 
@@ -329,7 +336,7 @@ export function buildHandoff(params: {
     const r = resolve(raw, false);
     if (r.kind === "miss") errors.push(`keep: anchor not found: "${raw.slice(0, 60)}" (copy an exact 10-35 char quote or use history({ query }))`);
     else if (r.kind === "ambiguous") {
-      const sample = r.hits.slice(-3).map((h) => `[${h.role}] ${firstLine(h.text, 50)}`).join(" | ");
+      const sample = r.hits.slice(-3).map((h) => `[${h.role}] ${firstLine(h.role === "user" ? foldSkillBlocks(h.text) : h.text, 50)}`).join(" | ");
       errors.push(`keep: anchor matched ${r.hits.length} entries ("${raw.slice(0, 40)}"): ${sample} — use a longer quote`);
     } else if (r.kind === "inherited" && !seen.has(r.item.id)) {
       seen.add(r.item.id);
@@ -339,11 +346,12 @@ export function buildHandoff(params: {
       seen.add(h.e.id);
       const owner = findToolOwner(params.context, h.e);
       const imgs = entryImages(h.e).length;
-      const body = owner ? `${entryText(owner, { ...textOpts, maxToolArgs: 400 })}\n${h.text}` : h.text;
+      const displayText = h.role === "user" ? foldSkillBlocks(h.text) : h.text;
+      const body = owner ? `${entryText(owner, { ...textOpts, maxToolArgs: 400 })}\n${displayText}` : displayText;
       items.push({
         id: h.e.id,
         kind: "verbatim",
-        label: `[${h.role}] ${firstLine(h.text, 80)}`,
+        label: `[${h.role}] ${firstLine(displayText, 80)}`,
         body: truncateTokens(body, 6_000, "\n… (truncated; use history({ id }) for full text)"),
         sources: [...new Set([owner?.id, h.e.id].filter((id): id is string => Boolean(id)))],
         window: nextWin,
@@ -486,5 +494,10 @@ export function queryHistory(
   const matched = q ? readable.filter((e) => norm(entryText(e)).includes(q)) : readable;
   const page = matched.slice(offset, offset + limit);
   const head = q ? `Search "${params.query}": ${matched.length} hit(s)` : `Branch entries: ${matched.length} total`;
-  return { text: [`${head} (showing ${page.length ? offset + 1 : 0}–${offset + page.length})`, ...page.map((e) => `- [${e.id}] (${entryRole(e)}) ${firstLine(entryText(e), 90)}`)].join("\n"), images: [] };
+  const previewOf = (e: SessionEntry) => {
+    const role = entryRole(e);
+    const txt = entryText(e);
+    return firstLine(role === "user" ? foldSkillBlocks(txt) : txt, 90);
+  };
+  return { text: [`${head} (showing ${page.length ? offset + 1 : 0}–${offset + page.length})`, ...page.map((e) => `- [${e.id}] (${entryRole(e)}) ${previewOf(e)}`)].join("\n"), images: [] };
 }

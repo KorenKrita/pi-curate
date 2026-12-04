@@ -449,4 +449,70 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
     expect(w4.ok).toBe(true);
     expect(queryHistory(entries, { query: "芙莉莲" }, ["day-pulse"], 12_000).text).toContain("c2dda930");
   });
+
+  test("folds expanded <skill> blocks in user curated verbatim items & history previews while preserving raw history({ id })", () => {
+    const skillBody = "Huge skill instructions\n".repeat(400);
+    const expandedUser = [
+      `<skill name="be-superintelligent, move-37" location="/tmp/a/SKILL.md">`,
+      skillBody,
+      "</skill>",
+      "",
+      "`$be-superintelligent` `$move-37` 能把我们代码量砍到只剩十分之一而维持功能不变么",
+      "",
+      `<skill name="move-37" location="/tmp/b/SKILL.md">`,
+      skillBody,
+      "</skill>",
+    ].join("\n");
+    const skillOnlyUser = `<skill name="review" location="/tmp/review/SKILL.md">\n# Review\n</skill>`;
+    const assistantCode = `Example tag:\n<skill name="demo" location="/tmp/demo/SKILL.md">\nkeep me intact\n</skill>`;
+    const plainTagUser = `Please check <skill name="fake">\nnot expanded\n</skill> syntax`;
+
+    const entries: SessionEntry[] = [
+      { type: "message", id: "u-exp", parentId: null, timestamp: "2026-12-04T00:00:00.000Z", message: { role: "user", content: expandedUser, timestamp: 1 } },
+      { type: "message", id: "u-only", parentId: "u-exp", timestamp: "2026-12-04T00:00:01.000Z", message: { role: "user", content: skillOnlyUser, timestamp: 2 } },
+      { type: "message", id: "a-code", parentId: "u-only", timestamp: "2026-12-04T00:00:02.000Z", message: { role: "assistant", content: [{ type: "text", text: assistantCode }], api: "openai", provider: "openai", model: "m", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 3 } },
+      { type: "message", id: "u-plain", parentId: "a-code", timestamp: "2026-12-04T00:00:03.000Z", message: { role: "user", content: plainTagUser, timestamp: 4 } },
+    ];
+
+    const built = buildHandoff({
+      window: 1,
+      reason: "user",
+      context: entries,
+      branch: entries,
+      excludeTypes: [],
+      maxHandoffTokens: 32_000,
+      sections: { Task: "Test skill folding" },
+      keep: [
+        "能把我们代码量砍到只剩十分之一而维持功能不变么",
+        "u-only",
+        "keep me intact",
+        "not expanded",
+      ],
+    });
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+
+    const expItem = built.items.find((i) => i.id === "u-exp")!;
+    expect(expItem.label).toContain("能把我们代码量砍到只剩十分之一而维持功能不变么");
+    expect(expItem.body).toContain("[skill: be-superintelligent, move-37]");
+    expect(expItem.body).toContain("[skill: move-37]");
+    expect(expItem.body).toContain("能把我们代码量砍到只剩十分之一而维持功能不变么");
+    expect(expItem.body).not.toContain("Huge skill instructions");
+
+    const onlyItem = built.items.find((i) => i.id === "u-only")!;
+    expect(onlyItem.label).toBe("[user] [skill: review]");
+    expect(onlyItem.body).toBe("[skill: review]");
+
+    const codeItem = built.items.find((i) => i.id === "a-code")!;
+    expect(codeItem.body).toContain("keep me intact");
+
+    const plainItem = built.items.find((i) => i.id === "u-plain")!;
+    expect(plainItem.body).toContain("not expanded");
+
+    // history({ list }) shows clean user prompt preview, while history({ id }) still returns raw un-folded skill body
+    const listed = queryHistory(entries, { list: true }, [], 12_000).text;
+    expect(listed).toContain("[u-exp] (user) `$be-superintelligent` `$move-37` 能把我们代码量砍到只剩十分之一而维持功能不变么");
+    const rawRead = queryHistory(entries, { id: "u-exp" }, [], 12_000).text;
+    expect(rawRead).toContain("Huge skill instructions");
+  });
 });
