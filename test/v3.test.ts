@@ -20,7 +20,7 @@ import {
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { buildHandoff,
-  CURATE_KIND, DEFAULT_CONFIG, queryHistory, resolveThresholds } from "../src/handoff.ts";
+  CURATE_KIND, DEFAULT_CONFIG, firstLine, fitItemsAndRender, queryHistory, resolveThresholds } from "../src/handoff.ts";
 import { createPiCurateExtension, type ScheduleIdle } from "../src/index.ts";
 
 const TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -580,9 +580,10 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
     });
     expect(accepted.ok).toBe(true);
     if (accepted.ok) {
-      expect(accepted.items.map((i) => i.id)).toEqual(["inh-large", "u-skill", "distilled-log"]);
-      expect(accepted.items[2]!.sources).toEqual(["u-log"]);
-      expect(accepted.items[2]!.userCarry).toBe(true);
+      // u-log preceded u-skill in entries, so its replacement stays in place chronologically.
+      expect(accepted.items.map((i) => i.id)).toEqual(["inh-large", "distilled-log", "u-skill"]);
+      expect(accepted.items[1]!.sources).toEqual(["u-log"]);
+      expect(accepted.items[1]!.userCarry).toBe(true);
     }
 
     // 3. Setting maxKeepItemTokens: 0 disables the guard (still capped by 6,000 hard truncate)
@@ -1228,12 +1229,213 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       await host.session.prompt("Host guard test user message.");
       await host.session.waitForIdle();
       expect(emptyRefusal).toContain("empty call");
-      expect(emptyRefusal).toContain("Host guard test user message");
+      expect(emptyRefusal).toContain("User snowball: 1 item(s)");
+      expect(emptyRefusal).not.toContain("Current auto-carried user items");
       expect(unknownRefusal).toContain("unknown parameter");
       expect(unknownRefusal).toContain("bogusKey");
       expect(host.sessionManager.getBranch().some((e) => e.type === "compaction")).toBe(false);
     } finally {
       host.session.dispose();
+    }
+  });
+
+  test("replaceUserItems preserves chronological timeline order & earliest window, firstLine extracts citation comments & continuation lines, and 50%-budget reminder surfaces largest user items", async () => {
+    // 1. firstLine extracts <assistant_citations> comments/text, joins short heading lines, and never throws on malformed JSON
+    const citationOnly = [
+      "[assistant-quote-1]",
+      "",
+      "<assistant_citations>",
+      "Reference block:",
+      JSON.stringify([
+        {
+          id: "assistant-quote-1",
+          citation: {
+            version: 1,
+            text: "summary stays compact",
+            comment: "这里的问题是没给列表怎么知道ID",
+          },
+        },
+      ]),
+      "</assistant_citations>",
+    ].join("\n");
+    expect(firstLine(citationOnly, 70)).toBe("[quote] 这里的问题是没给列表怎么知道ID");
+
+    const citationWithOutside = `看这个地方 [assistant-quote-1]\n<assistant_citations>[{"id":"assistant-quote-1","citation":{"text":"quoted body","comment":"漏了边界"}}]</assistant_citations>`;
+    expect(firstLine(citationWithOutside, 70)).toBe("看这个地方 [quote: 漏了边界]");
+
+    const citationNoComment = `[assistant-quote-1]\n<assistant_citations>[{"id":"assistant-quote-1","citation":{"text":"only quoted snippet"}}]</assistant_citations>`;
+    expect(firstLine(citationNoComment, 70)).toBe('[quote] "only quoted snippet"');
+
+    const malformedCitation = `[assistant-quote-1]\n<assistant_citations>[{broken json</assistant_citations>`;
+    expect(firstLine(malformedCitation, 70)).toContain("[assistant-quote-1]");
+
+    const shortHeaderMulti = "几个问题\n1. 参数设置合理么\n2. 提醒能看见么";
+    expect(firstLine(shortHeaderMulti, 70)).toBe("几个问题 1. 参数设置合理么 2. 提醒能看见么");
+
+    // Review B7 regression: prose mentioning literal <assistant_citations> BEFORE the appended real citation block
+    const literalTagBeforeCitation = [
+      "这里的 <assistant_citations> 怎么处理？ [assistant-quote-1]",
+      "",
+      "<assistant_citations>",
+      '[{"id":"assistant-quote-1","citation":{"text":"quoted body","comment":"先处理用户备注"}}]',
+      "</assistant_citations>",
+    ].join("\n");
+    expect(firstLine(literalTagBeforeCitation, 70)).toBe("这里的 <assistant_citations> 怎么处理？ [quote: 先处理用户备注]");
+
+    // 2. replaceUserItems keeps earliest slot & window (including reversed multi-target order & cross-window merge), while normal rewrites stay at tail
+    const comp2 = mkEntry({
+      id: "c-2",
+      type: "compaction",
+      summary: "prev",
+      firstKeptEntryId: null,
+      tokensBefore: 100_000,
+      details: {
+        kind: CURATE_KIND,
+        version: 1,
+        carryVersion: 2,
+        window: 2,
+        reason: "user",
+        curated: true,
+        sections: [{ name: "Task", body: "prev", window: 2 }],
+        items: [
+          { id: "inh-1", kind: "verbatim", label: "[user] first rule", body: "First rule from W1", sources: ["orig-1"], window: 1, userCarry: true },
+          { id: "inh-2", kind: "verbatim", label: "[user] second rule", body: "Second rule from W1", sources: ["orig-2"], window: 1, userCarry: true },
+          { id: "inh-3", kind: "verbatim", label: "[user] third rule", body: "Third rule from W2", sources: ["orig-3"], window: 2, userCarry: true },
+        ],
+      },
+    });
+    const uCur1 = mkEntry({ id: "u-cur-1", type: "message", message: { role: "user", content: "Current turn one", timestamp: 1 } });
+    const aWork = mkEntry({ id: "a-work", type: "message", message: { role: "assistant", content: [{ type: "text", text: "Unique milestone phrase verifying timeline behavior." }], timestamp: 2 } });
+    const uCur2 = mkEntry({ id: "u-cur-2", type: "message", message: { role: "user", content: "Current turn two", timestamp: 3 } });
+    const uCur3 = mkEntry({ id: "u-cur-3", type: "message", message: { role: "user", content: "Current turn three", timestamp: 4 } });
+    const branch = [comp2, uCur1, aWork, uCur2, uCur3];
+
+    const built = buildHandoff({
+      window: 2,
+      reason: "user",
+      context: branch,
+      branch,
+      excludeTypes: [],
+      maxHandoffTokens: 32_000,
+      sections: { Task: "Check in-place replaceUserItems ordering" },
+      rewrites: [
+        { id: "rw-tail", label: "Work note", body: "Verified milestone.", anchors: ["Unique milestone phrase verifying timeline"] },
+      ],
+      replaceUserItems: [
+        // Out-of-order targets: u-cur-2 (W3) listed BEFORE inh-2 (W1) -> must land at inh-2's slot with window=1
+        { id: "merged-w1", label: "Merged rule", body: "Combined second rule and turn two.", targets: ["u-cur-2", "inh-2"] },
+        // Single current-window target u-cur-1 -> must stay between inh-3 and u-cur-3 with window=3
+        { id: "rep-cur1", label: "Condensed turn one", body: "Condensed current turn one.", targets: ["u-cur-1"] },
+      ],
+    });
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+
+    expect(built.items.map((i) => i.id)).toEqual(["inh-1", "merged-w1", "inh-3", "rep-cur1", "u-cur-3", "rw-tail"]);
+    expect(built.items.find((i) => i.id === "merged-w1")!.window).toBe(1);
+    expect(built.items.find((i) => i.id === "rep-cur1")!.window).toBe(3);
+    expect(built.items.find((i) => i.id === "rw-tail")!.window).toBe(3);
+
+    // 3. Under budget eviction, oldest in-place replaced item is evicted BEFORE newer verbatim items
+    const fitted = fitItemsAndRender(
+      {
+        window: 3,
+        previousWindow: 2,
+        reason: "fallback",
+        curated: true,
+        sections: built.sections,
+        items: built.items.map((it) => ({ ...it, body: `${it.body} ${"pad ".repeat(90)}` })),
+        codemodeVarsLine: null,
+      },
+      600,
+    );
+    expect(fitted.omittedUserCarryIds[0]).toBe("inh-1");
+    expect(fitted.omittedUserCarryIds[1]).toBe("merged-w1");
+    expect(fitted.items.some((i) => i.id === "u-cur-3")).toBe(true);
+
+    // 4. 50%-budget reminder surfaces largest user items (deduped against oversized), and GUIDANCE omits empty-call hint & includes anchor guidance
+    const bigInherited = "inherited_payload_word ".repeat(350); // ~2000t
+    const bigCurrent = "current_oversized_word ".repeat(500); // > 1000t custom maxKeepItemTokens
+    const host = await createHost({
+      curateConfig: {
+        maxHandoffTokens: 4_000,
+        maxKeepItemTokens: 1_000,
+        reminderThresholdTokens: 50,
+        fallbackThresholdTokens: 500_000,
+      },
+      responses: (seen) => [
+        record(seen, fauxAssistantMessage("First reply to trigger soft reminder.")),
+        record(seen, fauxAssistantMessage("Seen reminder.")),
+      ],
+    });
+    try {
+      // Seed an inherited carry=user item so snowball >= 50% of 4000t
+      host.sessionManager.appendCompaction("prev", host.sessionManager.getLeafId() ?? "root", 10_000, {
+        kind: CURATE_KIND,
+        version: 1,
+        carryVersion: 2,
+        window: 2,
+        reason: "user",
+        curated: true,
+        sections: [{ name: "Task", body: "prev", window: 2 }],
+        items: [{ id: "inh-heavy", kind: "verbatim", label: "[user] heavy", body: bigInherited, sources: ["old-heavy"], window: 1, userCarry: true }],
+      });
+      await host.session.prompt(bigCurrent);
+      await host.session.waitForIdle();
+      await host.session.prompt("Follow-up to observe injected reminder.");
+      await host.session.waitForIdle();
+
+      const sysMsg = host.seen[0]?.messages.find((m) => m.role === "system") as { sections?: { pi_curate?: string } } | undefined;
+      const sysPrompt = sysMsg?.sections?.pi_curate ?? "";
+      const remEntry = host.sessionManager.getBranch().find((e) => e.type === "custom_message" && e.customType === "pi-curate/reminder");
+      const capturedReminder = remEntry && remEntry.type === "custom_message" ? String(remEntry.content) : "";
+
+      expect(sysPrompt).not.toContain("empty call `new_context({})`");
+      expect(sysPrompt).toContain("15–35 char verbatim phrase");
+      expect(sysPrompt).toContain("matching >5 entries");
+      expect(sysPrompt).toContain("replied \"3\"");
+      expect(capturedReminder).toContain("Oversized user items");
+      expect(capturedReminder).toContain("Largest carried user items");
+      expect(capturedReminder).toContain("[inh-heavy]");
+    } finally {
+      host.session.dispose();
+    }
+
+    // 5. Review B10/A11 regression: odd maxHandoffTokens uses exact 50% threshold (totalTokens * 2 >= budget)
+    const oddHost = await createHost({
+      curateConfig: {
+        maxHandoffTokens: 4_001,
+        maxKeepItemTokens: 0,
+        reminderThresholdTokens: 50,
+        fallbackThresholdTokens: 500_000,
+      },
+      responses: (seen) => [
+        record(seen, fauxAssistantMessage("First reply.")),
+        record(seen, fauxAssistantMessage("Second reply.")),
+      ],
+    });
+    try {
+      // Seed exact 2000 tokens (7992 ASCII chars / 4 = 1998t + 8 chars = 2t -> 2000 * 2 = 4000 < 4001 -> must NOT list Largest)
+      oddHost.sessionManager.appendCompaction("prev", oddHost.sessionManager.getLeafId() ?? "root", 10_000, {
+        kind: CURATE_KIND,
+        version: 1,
+        carryVersion: 2,
+        window: 2,
+        reason: "user",
+        curated: true,
+        sections: [{ name: "Task", body: "prev", window: 2 }],
+        items: [{ id: "inh-odd", kind: "verbatim", label: "[user] odd", body: "a".repeat(7_992), sources: ["old-odd"], window: 1, userCarry: true }],
+      });
+      await oddHost.session.prompt("12345678");
+      await oddHost.session.waitForIdle();
+      await oddHost.session.prompt("hi");
+      await oddHost.session.waitForIdle();
+      const oddRem = oddHost.sessionManager.getBranch().find((e) => e.type === "custom_message" && e.customType === "pi-curate/reminder");
+      const oddText = oddRem && oddRem.type === "custom_message" ? String(oddRem.content) : "";
+      expect(oddText).toContain("User snowball: 2 item(s) (~2000t / 4001t budget).");
+      expect(oddText).not.toContain("Largest carried user items");
+    } finally {
+      oddHost.session.dispose();
     }
   });
 });

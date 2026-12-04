@@ -17,22 +17,29 @@ const CT = {
 } as const;
 
 const GUIDANCE_BODY = `## Context rollover and history
-- \`new_context(...)\`: single-step zero-tail rollover into a fresh window (no preview/outline; empty call \`new_context({})\` is rejected and lists current user items). Anything not carried below leaves the window and stays readable via \`history()\`.
+- \`new_context(...)\`: single-step zero-tail rollover into a fresh window — submit your full handoff directly in one call (no preview/outline step). Anything not carried below leaves the window and stays readable via \`history()\`.
 - **Default retention rule**:
   - **Human \`user\` messages**: auto-kept verbatim (with \`<skill>\` folded) and snowballed across windows (\`carry=user\`), unless replaced via \`replaceUserItems\` or removed via \`dropUserItems\`.
   - **Everything else** (assistant replies, tool calls/results, machine callbacks, non-\`carry=user\` inherited items/sections): dropped by default and never snowballs unless explicitly kept or rewritten.
+- **How to use on a normal rollover**:
+  - Write \`sections\` (\`Task\`, \`State\`, \`Decisions\`, \`Next\`, \`Refs\`; no direct history IDs) for the big picture, plus \`rewrites\` for key work/tool/decision evidence you want backed by \`[history: id]\`.
+  - Leave normal human user messages alone — they carry forward automatically. Do not drop tiny routine confirmations (like "ok" / "可以") just to save a few tokens.
+  - Use \`replaceUserItems\` when: (1) a user message is oversized or noisy (big log, bloated citation metadata), (2) a short user reply depends on assistant context that will drop (e.g. user replied "3" to a numbered options list — condense into a self-contained decision and cite the options turn in \`anchors\`), or (3) a reminder/refusal flags budget pressure. Replacements stay in place chronologically (\`kind=rewrite carry=user note=model\`) and keep snowballing.
+  - Use \`dropUserItems\` only for obsolete, superseded, or noisy carried user items (raw history stays intact).
 - **Fields**:
-  - \`sections\` / \`keepSections\`: high-level handoff notes (\`Task\`, \`State\`, \`Decisions\`, \`Next\`, \`Refs\`; no direct history IDs).
-  - \`keep\`: short exact quotes (10–35 chars from this window) or inherited IDs for assistant/tool/machine entries to keep verbatim (human \`user\` messages are auto-kept and never needed here).
-  - \`rewrites\`: \`[{ id?, label, body, anchors }]\` — distill work/tool evidence and attach \`[history: id]\`. Never removes cited user messages and does NOT snowball.
-  - \`replaceUserItems\`: \`[{ id?, label, body, targets, anchors? }]\` — \`targets\` (required, each uniquely matching 1 carried/human user item) are replaced by your self-contained model note (\`kind=rewrite carry=user note=model\`), which keeps snowballing; optional \`anchors\` cite extra context (e.g. an assistant options list when condensing a short reply like "3").
-  - \`dropUserItems\`: \`["<id or exact quote>", ...]\` — remove obsolete/trivial user items from the snowball (history stays intact).
+  - \`sections\` / \`keepSections\`: new/updated summary sections, or inherited section names to keep verbatim.
+  - \`keep\`: unique 15–35 char verbatim phrases (from this window) or inherited IDs for assistant/tool/machine entries to preserve verbatim (human \`user\` messages are auto-kept and never needed here).
+  - \`rewrites\`: \`[{ id?, label, body, anchors }]\` — distill work/tool/assistant evidence and attach \`[history: id]\`. Never removes cited user messages and does NOT snowball.
+  - \`replaceUserItems\`: \`[{ id?, label, body, targets, anchors? }]\` — \`targets\` (required, each uniquely matching 1 carried/human user item by ID, exact text, or unique quote) are replaced in place; optional \`anchors\` cite extra non-replaced context.
+  - \`dropUserItems\`: \`["<id or exact quote>", ...]\` — remove obsolete or noisy user items from future rollovers.
+  - **Anchor tip** (\`keep\` / \`anchors\`): copy a unique 15–35 char verbatim phrase from the target reply/tool output, or use an inherited/history ID; avoid bare paths, commit hashes, or repeated terms (\`anchors\` matching >5 entries and ambiguous \`keep\` quotes are refused).
 - \`history({ id, offset? } | { query, window?, order? } | { list: true, window?, order? })\`: inspect earlier windows (newest-first; page-1 images). During idle tidy, never resume prior work.`;
 const GUIDANCE_TAGGED = `<pi_curate>\n${GUIDANCE_BODY}\n</pi_curate>`;
 
 const CHEAT_SHEET = [
-  "Rules: human user messages auto-keep & snowball (carry=user); everything else (assistant/tools/callbacks/non-user inherited items) drops unless passed.",
-  "Use sections for overview, rewrites for work/tool evidence (never removes users), replaceUserItems ({ targets, anchors?, label, body }) to condense/merge user items, dropUserItems to remove trivial user items.",
+  "Default rule: human user messages auto-keep & snowball (carry=user); everything else (assistant/tools/callbacks/non-user inherited items) drops unless passed.",
+  "Normal rollover (one step): pass sections for overview + rewrites for key work/tool evidence (anchors: copy a unique 15-35 char verbatim phrase or ID; avoid bare paths/hashes repeating >5x).",
+  'Only touch user items when needed: use replaceUserItems ({ targets, anchors?, label, body }) for oversized/noisy messages, context-dependent short replies (e.g. "3" -> full decision + options turn in anchors), or budget warnings; use dropUserItems only for obsolete/noisy items (skip tiny routine acks).',
   'Minimal example: new_context({ sections: { Task: "...", State: "...", Decisions: "...", Next: "...", Refs: "..." } })',
 ].join("\n");
 
@@ -40,7 +47,7 @@ const NEW_CTX_PARAMS = Type.Object(
   {
     keepSections: Type.Optional(Type.Array(Type.String(), { description: "Inherited section names from the prior window to keep verbatim." })),
     sections: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "High-level summary sections (Task, State, Decisions, Next, Refs). Empty string omits a section." })),
-    keep: Type.Optional(Type.Array(Type.String(), { description: "Short exact quotes (10–35 chars) or inherited IDs for assistant/tool/machine entries to keep verbatim. Human user messages are auto-kept and never needed here." })),
+    keep: Type.Optional(Type.Array(Type.String(), { description: "Unique 15–35 char verbatim phrases (from this window) or inherited IDs for assistant/tool/machine entries to preserve verbatim. Human user messages are auto-kept and never needed here." })),
     rewrites: Type.Optional(
       Type.Array(
         Type.Object(
@@ -48,7 +55,7 @@ const NEW_CTX_PARAMS = Type.Object(
             id: Type.Optional(Type.String({ description: "Optional explicit ID." })),
             label: Type.String({ description: "Short title (required)." }),
             body: Type.String({ description: "Distilled work/tool summary (required, non-empty). Never removes cited user items and does not snowball." }),
-            anchors: Type.Array(Type.String(), { description: "Required backing anchors (exact quotes, inherited IDs, or readable earlier-window IDs)." }),
+            anchors: Type.Array(Type.String(), { description: "Required backing anchors: copy a unique 15–35 char verbatim phrase from the target reply/tool output, or use an inherited/history ID; avoid bare paths, commit hashes, or repeated terms (>5 matches are refused)." }),
           },
         ),
         { description: "Distill work/tool/assistant evidence and attach [history: id]. Never removes cited user messages and does not snowball." },
@@ -60,15 +67,15 @@ const NEW_CTX_PARAMS = Type.Object(
           {
             id: Type.Optional(Type.String({ description: "Optional explicit ID." })),
             label: Type.String({ description: "Short title (required)." }),
-            body: Type.String({ description: "Self-contained model note replacing the targeted user item(s); carries across windows as kind=rewrite carry=user note=model." }),
+            body: Type.String({ description: "Self-contained model note replacing the targeted user item(s) in place; carries across windows as kind=rewrite carry=user note=model." }),
             targets: Type.Array(Type.String(), { description: "Required list of carried/human user items to replace (each must uniquely match 1 user item by ID, exact text, or unique quote; automatically added to sources)." }),
-            anchors: Type.Optional(Type.Array(Type.String(), { description: "Optional extra non-replaced context to cite in [history: ...] (e.g. the assistant options turn for a short reply like \"3\")." })),
+            anchors: Type.Optional(Type.Array(Type.String(), { description: "Optional extra non-replaced context to cite in [history: ...] (e.g. a unique 15–35 char verbatim phrase from the assistant options turn for a short reply like \"3\"; avoid repeated terms >5x)." })),
           },
         ),
-        { description: "Replace/condense carried human user items into a self-contained snowballed note." },
+        { description: "Replace/condense carried human user items in place with a self-contained snowballed note. Use for oversized/noisy messages, short replies depending on dropped assistant context (e.g. \"3\"), or budget warnings." },
       ),
     ),
-    dropUserItems: Type.Optional(Type.Array(Type.String(), { description: "Remove obsolete/trivial carried human user items from future rollovers (each must uniquely match 1 user item; raw history stays intact)." })),
+    dropUserItems: Type.Optional(Type.Array(Type.String(), { description: "Remove obsolete or noisy carried human user items from future rollovers (each must uniquely match 1 user item; skip tiny routine confirmations like \"ok\" on normal rollovers; raw history stays intact)." })),
     userRequested: Type.Optional(Type.Boolean({ description: "Set true only when the user explicitly asked to roll over now." })),
   },
 );
@@ -247,13 +254,26 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
     const isExternal = (ctx: ExtensionContext) => Boolean(ctx.model?.id && cfg.externalCompactionModels.includes(ctx.model.id));
 
     const preflightBlock = (branch: readonly SessionEntry[]): string => {
-      const roster = buildUserRoster(contextSlice(branch), branch, cfg.maxKeepItemTokens, cfg.maxHandoffTokens, false);
+      const roster = buildUserRoster(contextSlice(branch), branch, cfg.maxKeepItemTokens, cfg.maxHandoffTokens);
       const notes = [`User snowball: ${roster.count} item(s) (~${roster.totalTokens}t / ${cfg.maxHandoffTokens}t budget).`];
+      const shownIds = new Set<string>();
       if (roster.oversized.length > 0) {
         notes.push(
           "Oversized user items (> limit; handle with replaceUserItems or dropUserItems):",
-          ...roster.oversized.slice(0, 5).map((o) => `  - [${o.id}] (~${o.tokens}t) ${o.preview}`),
+          ...roster.oversized.slice(0, 5).map((o) => {
+            shownIds.add(o.id);
+            return `  - [${o.id}] (~${o.tokens}t) ${o.preview}`;
+          }),
         );
+      }
+      if (cfg.maxHandoffTokens > 0 && roster.totalTokens * 2 >= cfg.maxHandoffTokens) {
+        const topExtra = roster.largest.filter((x) => !shownIds.has(x.id)).slice(0, 5);
+        if (topExtra.length > 0) {
+          notes.push(
+            "Largest carried user items (snowball >= 50% budget; condense/drop if stale):",
+            ...topExtra.map((o) => `  - [${o.id}] (~${o.tokens}t) ${o.preview}`),
+          );
+        }
       }
       return `${CHEAT_SHEET}\n${notes.join("\n")}`;
     };
@@ -368,7 +388,7 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
       name: "new_context",
       label: "New Context",
       description:
-        "Single-step zero-tail rollover into a fresh window (no outline preview). Human user messages are auto-kept and snowball across windows (carry=user) unless replaced via replaceUserItems or removed via dropUserItems. Assistant replies, tool calls/results, machine callbacks, and non-carry=user inherited items drop by default unless explicitly passed in sections/keep/rewrites.",
+        "Single-step zero-tail rollover into a fresh window (submit directly in one call; no preview/outline). Human user messages auto-keep and snowball across windows (carry=user) unless replaced via replaceUserItems or removed via dropUserItems; assistant replies, tool calls/results, machine callbacks, and non-carry=user inherited items drop by default unless passed in sections/keep/rewrites.",
       parameters: NEW_CTX_PARAMS,
       async execute(_id, params, _signal, _onUpdate, ctx) {
         for (const cmId of activeCodemodeCalls) curateInvokedInCodemode.add(cmId);
@@ -396,9 +416,7 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
           Boolean(params.replaceUserItems?.length) ||
           Boolean(params.dropUserItems?.length);
         if (!hasExplicitPayload) {
-          const roster = buildUserRoster(contextSlice(branch), branch, cfg.maxKeepItemTokens, cfg.maxHandoffTokens, true);
-          const rosterText = roster.lines.length > 0 ? `\nCurrent auto-carried user items (${roster.count}, ~${roster.totalTokens}t):\n${roster.lines.join("\n")}` : "";
-          const msg = `new_context refused: empty call (v3 is single-step — pass sections/rewrites directly; nothing was scheduled).${rosterText}\n${CHEAT_SHEET}`;
+          const msg = `new_context refused: empty call (v3 is single-step — pass sections/rewrites directly; nothing was scheduled).\n${preflightBlock(branch)}`;
           return { content: [{ type: "text", text: msg }], details: { status: "refused", reason: msg } };
         }
         const u = ctx.getContextUsage();

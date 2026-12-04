@@ -281,9 +281,53 @@ export function foldSkillBlocks(text: string): string {
   return text.replace(SKILL_BLOCK_RE, "[skill: $1]");
 }
 
+function extractCitationPreview(s: string): string | null {
+  const endTag = s.lastIndexOf("</assistant_citations>");
+  if (endTag < 0) return null;
+  const startTag = s.lastIndexOf("<assistant_citations>", endTag);
+  if (startTag < 0) return null;
+  const block = s.slice(startTag + "<assistant_citations>".length, endTag);
+  const arrStart = block.indexOf("[");
+  const arrEnd = block.lastIndexOf("]");
+  const snippets: string[] = [];
+  if (arrStart >= 0 && arrEnd > arrStart) {
+    try {
+      const parsed: unknown = JSON.parse(block.slice(arrStart, arrEnd + 1));
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          const cit = (item as { citation?: { comment?: unknown; text?: unknown } } | null)?.citation;
+          const comment = typeof cit?.comment === "string" ? cit.comment.replace(/\s+/g, " ").trim() : "";
+          const quoted = typeof cit?.text === "string" ? cit.text.replace(/\s+/g, " ").trim() : "";
+          if (comment) snippets.push(comment);
+          else if (quoted) snippets.push(`"${quoted}"`);
+        }
+      }
+    } catch {
+      // Malformed JSON falls back to normal line extraction.
+    }
+  }
+  if (snippets.length === 0) return null;
+  const outside = `${s.slice(0, startTag)}\n${s.slice(endTag + "</assistant_citations>".length)}`
+    .split("\n")
+    .map((x) => x.replace(/\[assistant-quote-\d+\]/g, "").trim())
+    .filter((x) => x.length > 0 && !/^\[skill: [^\]]+\]$/.test(x))
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const joined = snippets.join("; ");
+  return outside ? `${outside} [quote: ${joined}]` : `[quote] ${joined}`;
+}
+
 export const firstLine = (s: string, max = 90) => {
+  const citPreview = extractCitationPreview(s);
+  if (citPreview) return citPreview.length > max ? `${citPreview.slice(0, max - 1)}…` : citPreview;
   const lines = s.split("\n").map((x) => x.trim()).filter(Boolean);
-  const l = lines.find((x) => !/^\[skill: [^\]]+\]$/.test(x)) ?? lines[0] ?? "";
+  const nonSkill = lines.filter((x) => !/^\[skill: [^\]]+\]$/.test(x));
+  let l = "";
+  for (const line of nonSkill.length > 0 ? nonSkill : lines) {
+    l = l ? `${l} ${line}` : line;
+    if (l.length > max) break;
+  }
   return l.length > max ? `${l.slice(0, max - 1)}…` : l;
 };
 
@@ -362,16 +406,20 @@ export function buildUserRoster(
   branch: readonly SessionEntry[],
   maxKeepItemTokens: number,
   maxHandoffTokens: number,
-  includeAll = false,
-): { count: number; totalTokens: number; oversized: Array<{ id: string; tokens: number; preview: string }>; lines: string[] } {
+): {
+  count: number;
+  totalTokens: number;
+  oversized: Array<{ id: string; tokens: number; preview: string }>;
+  largest: Array<{ id: string; tokens: number; preview: string }>;
+} {
   const edits = collectContextEdits(branch);
   const prev = context[0]?.type === "compaction" && isCurateDetails(context[0].details) ? context[0].details : null;
   const legacyCarry = prev !== null && prev.carryVersion === undefined;
   const effectiveContext = applyContextEdits(context, edits);
 
   const seen = new Set<string>();
-  const lines: string[] = [];
   const oversized: Array<{ id: string; tokens: number; preview: string }> = [];
+  const all: Array<{ id: string; tokens: number; preview: string }> = [];
   let totalTokens = 0;
 
   for (const raw of prev?.items ?? []) {
@@ -380,7 +428,7 @@ export function buildUserRoster(
     seen.add(it.id);
     const tok = estimateTokens(it.body);
     totalTokens += tok;
-    if (includeAll) lines.push(`- [${it.id}] (inherited carry=user, ~${tok}t) ${firstLine(it.body, 70)}`);
+    all.push({ id: it.id, tokens: tok, preview: firstLine(it.body, 70) });
   }
   for (const e of effectiveContext) {
     if (!isHumanUserEntry(e) || seen.has(e.id)) continue;
@@ -389,13 +437,14 @@ export function buildUserRoster(
     const tok = estimateTokens(folded);
     totalTokens += tok;
     const prevLine = firstLine(folded, 70);
+    all.push({ id: e.id, tokens: tok, preview: prevLine });
     if (maxKeepItemTokens > 0 && tok > maxKeepItemTokens) {
       oversized.push({ id: e.id, tokens: tok, preview: prevLine });
     }
-    if (includeAll) lines.push(`- [${e.id}] (user, ~${tok}t${maxKeepItemTokens > 0 && tok > maxKeepItemTokens ? " > limit!" : ""}) ${prevLine}`);
   }
+  const largest = [...all].sort((a, b) => b.tokens - a.tokens).slice(0, 10);
   void maxHandoffTokens;
-  return { count: seen.size, totalTokens, oversized, lines };
+  return { count: seen.size, totalTokens, oversized, largest };
 }
 
 export function buildHandoff(params: {
@@ -507,20 +556,20 @@ export function buildHandoff(params: {
   // Dedicated resolver for destructive user-snowball operations (replaceUserItems[].targets & dropUserItems).
   // Pool is STRICTLY inherited userCarry items + current-window human user entries. Order: exact ID -> exact full text -> unique substring.
   type UserPoolItem =
-    | { kind: "inherited"; id: string; item: CuratedItem; raw: string; folded: string; normFolded: string }
-    | { kind: "entry"; id: string; hit: ReturnType<typeof toIndexed>; raw: string; folded: string; normFolded: string };
+    | { kind: "inherited"; poolIdx: number; id: string; item: CuratedItem; raw: string; folded: string; normFolded: string }
+    | { kind: "entry"; poolIdx: number; id: string; hit: ReturnType<typeof toIndexed>; raw: string; folded: string; normFolded: string };
 
   const userPool: UserPoolItem[] = [];
   const userPoolSeen = new Set<string>();
   for (const it of survivingInhItems) {
     if (!it.userCarry || userPoolSeen.has(it.id)) continue;
     userPoolSeen.add(it.id);
-    userPool.push({ kind: "inherited", id: it.id, item: it, raw: it.body, folded: it.body, normFolded: norm(it.body) });
+    userPool.push({ kind: "inherited", poolIdx: userPool.length, id: it.id, item: it, raw: it.body, folded: it.body, normFolded: norm(it.body) });
   }
   for (const h of indexed) {
     if (!h.isHumanUser || userPoolSeen.has(h.e.id)) continue;
     userPoolSeen.add(h.e.id);
-    userPool.push({ kind: "entry", id: h.e.id, hit: h, raw: h.text, folded: h.foldedText, normFolded: h.normFoldedText });
+    userPool.push({ kind: "entry", poolIdx: userPool.length, id: h.e.id, hit: h, raw: h.text, folded: h.foldedText, normFolded: h.normFoldedText });
   }
 
   const resolveUserTarget = (rawRef: string) => {
@@ -580,7 +629,9 @@ export function buildHandoff(params: {
     sources: string[];
     totalImgs: number;
     userCarry: boolean;
+    window: number;
   }> = [];
+  const replaceSlotByTargetId = new Map<string, number>();
 
   for (const rep of params.replaceUserItems ?? []) {
     const label = String(rep.label ?? "").trim();
@@ -599,6 +650,9 @@ export function buildHandoff(params: {
     const sources: string[] = [];
     let unbackedInhImgs = 0;
     const seenUnbackedInh = new Set<string>();
+    let earliestPoolIdx = Infinity;
+    let earliestTargetId: string | null = null;
+    let earliestWindow = nextWin;
 
     for (const rawT of rawTargets) {
       const t = typeof rawT === "string" ? rawT.trim() : "";
@@ -616,7 +670,14 @@ export function buildHandoff(params: {
         const tid = r.target.id;
         if (droppedUserIds.has(tid)) errors.push(`replaceUserItems("${tag}"): user item [${tid}] cannot be both dropped and replaced`);
         else if (replacedUserIds.has(tid)) errors.push(`replaceUserItems("${tag}"): user item [${tid}] is targeted more than once`);
-        else replacedUserIds.add(tid);
+        else {
+          replacedUserIds.add(tid);
+          if (r.target.poolIdx < earliestPoolIdx) {
+            earliestPoolIdx = r.target.poolIdx;
+            earliestTargetId = tid;
+            earliestWindow = r.target.kind === "inherited" ? r.target.item.window : nextWin;
+          }
+        }
 
         if (r.target.kind === "inherited") {
           sources.push(...r.target.item.sources);
@@ -640,7 +701,7 @@ export function buildHandoff(params: {
       if (r.kind === "miss") errors.push(`replaceUserItems("${tag}"): anchor not found: "${a.slice(0, 60)}"`);
       else if (r.kind === "ambiguous") {
         const sample = r.hits.slice(-3).map((h) => `[${h.e.id} ${h.role}] ${matchSnippet(h.foldedText, a, 45)}`).join(" | ");
-        errors.push(`replaceUserItems("${tag}"): anchor matched ${r.hits.length} entries ("${a.slice(0, 40)}"): ${sample} — use a more specific quote or ID`);
+        errors.push(`replaceUserItems("${tag}"): anchor matched ${r.hits.length} entries ("${a.slice(0, 40)}"): ${sample} — copy a unique 15-35 char phrase or ID (max 5 matches)`);
       } else if (r.kind === "inherited") {
         sources.push(...r.item.sources);
         if (r.item.sources.length === 0 && !seenUnbackedInh.has(r.item.id)) {
@@ -663,6 +724,8 @@ export function buildHandoff(params: {
       const se = branchById.get(sid);
       if (se) totalImgs += entryImages(se).length;
     }
+    const draftIdx = rewriteDrafts.length;
+    if (earliestTargetId !== null) replaceSlotByTargetId.set(earliestTargetId, draftIdx);
     rewriteDrafts.push({
       explicitId: rep.id?.trim().slice(0, 48) || undefined,
       label,
@@ -670,6 +733,7 @@ export function buildHandoff(params: {
       sources: uniqueSources,
       totalImgs,
       userCarry: true,
+      window: earliestWindow,
     });
   }
 
@@ -699,7 +763,7 @@ export function buildHandoff(params: {
       if (r.kind === "miss") errors.push(`rewrites("${label}"): anchor not found: "${a.slice(0, 60)}"`);
       else if (r.kind === "ambiguous") {
         const sample = r.hits.slice(-3).map((h) => `[${h.e.id} ${h.role}] ${matchSnippet(h.foldedText, a, 45)}`).join(" | ");
-        errors.push(`rewrites("${label}"): anchor matched ${r.hits.length} entries ("${a.slice(0, 40)}"): ${sample} — use a more specific quote or ID`);
+        errors.push(`rewrites("${label}"): anchor matched ${r.hits.length} entries ("${a.slice(0, 40)}"): ${sample} — copy a unique 15-35 char phrase or ID (max 5 matches)`);
       } else if (r.kind === "inherited") {
         sources.push(...r.item.sources);
         if (r.item.sources.length === 0 && !seenUnbackedInh.has(r.item.id)) {
@@ -728,16 +792,20 @@ export function buildHandoff(params: {
       sources: uniqueSources,
       totalImgs,
       userCarry: false,
+      window: nextWin,
     });
   }
 
   const suppressedUserIds = new Set<string>([...droppedUserIds, ...replacedUserIds]);
-  const items: CuratedItem[] = [];
+  type TimelineSlot = { kind: "item"; item: CuratedItem } | { kind: "replace"; draftIdx: number };
+  const userSlots: TimelineSlot[] = [];
+  const tailItems: CuratedItem[] = [];
+  const placedReplaceDrafts = new Set<number>();
   const seen = new Set<string>();
   const maxKeepItemTokens = params.maxKeepItemTokens ?? DEFAULT_CONFIG.maxKeepItemTokens;
   const hardKeepCap = maxKeepItemTokens > 0 ? Math.max(6_000, maxKeepItemTokens) : 6_000;
 
-  const pushVerbatimEntry = (h: ReturnType<typeof toIndexed>, via: "keep" | "auto-user") => {
+  const pushVerbatimEntry = (h: ReturnType<typeof toIndexed>, via: "keep" | "auto-user", emitItem: (item: CuratedItem) => void) => {
     if (seen.has(h.e.id)) return;
     seen.add(h.e.id);
     const owner = findToolOwner(effectiveContext, h.e);
@@ -747,7 +815,7 @@ export function buildHandoff(params: {
     const userCarry = h.isHumanUser ? true : undefined;
     if (maxKeepItemTokens > 0 && bodyTokens > maxKeepItemTokens) {
       if (params.reason === "fallback") {
-        items.push({
+        emitItem({
           id: h.e.id,
           kind: "verbatim",
           label: `[${h.role}] ${firstLine(h.foldedText, 80)}`,
@@ -768,7 +836,7 @@ export function buildHandoff(params: {
       );
       return;
     }
-    items.push({
+    emitItem({
       id: h.e.id,
       kind: "verbatim",
       label: `[${h.role}] ${firstLine(h.foldedText, 80)}`,
@@ -780,39 +848,57 @@ export function buildHandoff(params: {
     });
   };
 
-  // Phase 2: auto-carry prior userCarry items (snowball across windows unless hidden or explicitly dropped/replaced)
+  // Phase 2: auto-carry prior userCarry items (snowball across windows unless hidden or explicitly dropped/replaced; replacements stay in place)
   for (const it of survivingInhItems) {
-    if (!it.userCarry || suppressedUserIds.has(it.id) || seen.has(it.id)) continue;
+    if (!it.userCarry) continue;
+    const repIdx = replaceSlotByTargetId.get(it.id);
+    if (repIdx !== undefined) {
+      if (!placedReplaceDrafts.has(repIdx)) {
+        placedReplaceDrafts.add(repIdx);
+        userSlots.push({ kind: "replace", draftIdx: repIdx });
+      }
+      continue;
+    }
+    if (suppressedUserIds.has(it.id) || seen.has(it.id)) continue;
     seen.add(it.id);
-    items.push(it);
+    userSlots.push({ kind: "item", item: it });
   }
 
-  // Phase 3: auto-keep current-window human user entries (excluding machine callbacks and explicitly dropped/replaced entries)
+  // Phase 3: auto-keep current-window human user entries (excluding machine callbacks and explicitly dropped/replaced entries; replacements stay in place)
   for (const h of indexed) {
-    if (!h.isHumanUser || suppressedUserIds.has(h.e.id)) continue;
-    pushVerbatimEntry(h, "auto-user");
+    if (!h.isHumanUser) continue;
+    const repIdx = replaceSlotByTargetId.get(h.e.id);
+    if (repIdx !== undefined) {
+      if (!placedReplaceDrafts.has(repIdx)) {
+        placedReplaceDrafts.add(repIdx);
+        userSlots.push({ kind: "replace", draftIdx: repIdx });
+      }
+      continue;
+    }
+    if (suppressedUserIds.has(h.e.id)) continue;
+    pushVerbatimEntry(h, "auto-user", (item) => userSlots.push({ kind: "item", item }));
   }
 
   // Phase 4: explicit keep entries (for assistant/tool/machine entries, or inherited non-userCarry items; deduped if already carried)
   for (const raw of params.keep ?? []) {
     const r = resolve(raw, false);
-    if (r.kind === "miss") errors.push(`keep: anchor not found: "${raw.slice(0, 60)}" (copy an exact 10-35 char quote or use history({ query }))`);
+    if (r.kind === "miss") errors.push(`keep: anchor not found: "${raw.slice(0, 60)}" (copy a unique 15-35 char verbatim phrase or use history({ query }))`);
     else if (r.kind === "ambiguous") {
       const sample = r.hits.slice(-3).map((h) => `[${h.e.id} ${h.role}] ${matchSnippet(h.foldedText, raw, 50)}`).join(" | ");
-      errors.push(`keep: anchor matched ${r.hits.length} entries ("${raw.slice(0, 40)}"): ${sample} — use a longer quote or ID`);
+      errors.push(`keep: anchor matched ${r.hits.length} entries ("${raw.slice(0, 40)}"): ${sample} — use a longer unique 15-35 char phrase or ID`);
     } else if (r.kind === "inherited") {
       if (suppressedUserIds.has(r.item.id)) {
         errors.push(`keep: entry [${r.item.id}] cannot be both kept and dropped/replaced`);
       } else if (!seen.has(r.item.id)) {
         seen.add(r.item.id);
-        items.push(r.item);
+        tailItems.push(r.item);
       }
     } else if (r.kind === "entries") {
       const h = r.hits[0]!;
       if (suppressedUserIds.has(h.e.id)) {
         errors.push(`keep: entry [${h.e.id}] cannot be both kept and dropped/replaced`);
       } else {
-        pushVerbatimEntry(h, "keep");
+        pushVerbatimEntry(h, "keep", (item) => tailItems.push(item));
       }
     }
   }
@@ -821,8 +907,10 @@ export function buildHandoff(params: {
   const reservedExplicitIds = new Set(
     rewriteDrafts.map((rw) => rw.explicitId).filter((id): id is string => Boolean(id)),
   );
+  const finalizedReplace = new Map<number, CuratedItem>();
   let seq = 1;
-  for (const rw of rewriteDrafts) {
+  for (let draftIdx = 0; draftIdx < rewriteDrafts.length; draftIdx++) {
+    const rw = rewriteDrafts[draftIdx]!;
     let id: string;
     if (rw.explicitId) {
       if (seen.has(rw.explicitId)) {
@@ -836,17 +924,29 @@ export function buildHandoff(params: {
       } while (seen.has(id) || reservedExplicitIds.has(id));
     }
     seen.add(id);
-    items.push({
+    const finalized: CuratedItem = {
       id,
       kind: "rewrite",
       label: rw.label,
       body: rw.body,
       sources: rw.sources,
-      window: nextWin,
+      window: rw.window,
       ...(rw.totalImgs > 0 ? { imageCount: rw.totalImgs } : {}),
       ...(rw.userCarry ? { userCarry: true } : {}),
-    });
+    };
+    if (rw.userCarry && placedReplaceDrafts.has(draftIdx)) finalizedReplace.set(draftIdx, finalized);
+    else tailItems.push(finalized);
   }
+
+  const items: CuratedItem[] = [];
+  for (const slot of userSlots) {
+    if (slot.kind === "item") items.push(slot.item);
+    else {
+      const repItem = finalizedReplace.get(slot.draftIdx);
+      if (repItem) items.push(repItem);
+    }
+  }
+  items.push(...tailItems);
 
   if (errors.length > 0) return { ok: false, errors };
   const sections = [...secMap.values()];
