@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext, SessionBoundaryDraft, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ContextEditEntry, ExtensionAPI, ExtensionContext, SessionBoundaryDraft, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
   buildHandoff, CURATE_KIND, estimateTokens, findToolOwner, fitAndRender, isCodemodeCurateResult,
@@ -52,20 +52,42 @@ function windowOf(branch: readonly SessionEntry[]): number {
   return 1;
 }
 
-/** Reconstruct the SDK-visible current window: compaction + kept tail before it + entries after it. */
+/** Reconstruct the SDK-visible current window: compaction + kept tail + post-compaction entries, with context_edits applied (A4). */
 function contextSlice(branch: readonly SessionEntry[]): SessionEntry[] {
+  let raw: SessionEntry[] = [...branch];
   for (let i = branch.length - 1; i >= 0; i--) {
     const e = branch[i]!;
     if (e.type === "compaction") {
       const keptId = e.firstKeptEntryId;
       if (keptId && keptId !== e.id) {
         const kIdx = branch.findIndex((x) => x.id === keptId);
-        if (kIdx >= 0 && kIdx < i) return [e, ...branch.slice(kIdx, i), ...branch.slice(i + 1)];
+        if (kIdx >= 0 && kIdx < i) { raw = [e, ...branch.slice(kIdx, i), ...branch.slice(i + 1)]; break; }
       }
-      return branch.slice(i);
+      raw = branch.slice(i);
+      break;
     }
   }
-  return [...branch];
+  const edits = new Map<string, ContextEditEntry["replacement"]>();
+  for (const e of branch) if (e.type === "context_edit") edits.set(e.targetId, e.replacement);
+  if (edits.size === 0) return raw;
+  const out: SessionEntry[] = [];
+  for (const e of raw) {
+    if (!edits.has(e.id)) { out.push(e); continue; }
+    const rep = edits.get(e.id);
+    if (rep === null) continue;
+    if (e.type === "message") out.push({ ...e, message: { ...e.message, content: rep!.content } } as SessionEntry);
+    else if (e.type === "custom_message") out.push({ ...e, content: rep!.content } as SessionEntry);
+    else out.push(e);
+  }
+  return out;
+}
+
+function lastAssistantId(branch: readonly SessionEntry[]): string | null {
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const e = branch[i]!;
+    if (e.type === "message" && e.message.role === "assistant") return e.id;
+  }
+  return null;
 }
 
 function queryVars(pi: ExtensionAPI): string | null {
@@ -90,6 +112,12 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
     let idleActive = false;
     let lastBusy = false;
 
+    // Live tracking of outer codemode calls that invoked new_context/history so we never guess by regex (A3/A5)
+    const activeCodemodeCalls = new Set<string>();
+    const curateInvokedInCodemode = new Set<string>();
+    const pureCurateCodemodeIds = new Set<string>();
+    const mixedBusinessCodemodeIds = new Set<string>();
+
     const emit = (ev: string) => (pi.events as { emit?: (e: string, d: unknown) => void })?.emit?.(ev, undefined);
     const setBusy = () => {
       const busy = Boolean(scheduled || pendingCommit || maintAttempt > 0 || idleActive);
@@ -113,11 +141,29 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
       cancelIdle();
       remindedWin = null;
       maintExhaustedWin = null;
+      activeCodemodeCalls.clear();
+      curateInvokedInCodemode.clear();
+      pureCurateCodemodeIds.clear();
+      mixedBusinessCodemodeIds.clear();
       resetWindow();
     };
     const physWindow = (ctx: ExtensionContext, u: { contextWindow?: number } | null | undefined) =>
       (u?.contextWindow && u.contextWindow > 0 ? u.contextWindow : ctx.model?.contextWindow) ?? 0;
     const isExternal = (ctx: ExtensionContext) => Boolean(ctx.model?.id && cfg.externalCompactionModels.includes(ctx.model.id));
+
+    pi.on("tool_execution_start", (event) => {
+      if (event.toolName === "codemode") activeCodemodeCalls.add(event.toolCallId);
+    });
+    pi.on("tool_execution_end", (event) => {
+      if (event.toolName !== "codemode") return;
+      activeCodemodeCalls.delete(event.toolCallId);
+      if (!curateInvokedInCodemode.has(event.toolCallId)) return;
+      const details = (event.result as { details?: { touchedPaths?: unknown[]; ledger?: Array<{ tool?: string; op?: string }> } } | undefined)?.details;
+      const hasTouched = Array.isArray(details?.touchedPaths) && details.touchedPaths.length > 0;
+      const hasOtherLedger = Array.isArray(details?.ledger) && details.ledger.some((l) => l.tool !== "new_context" && l.tool !== "history");
+      if (hasTouched || hasOtherLedger) mixedBusinessCodemodeIds.add(event.toolCallId);
+      else pureCurateCodemodeIds.add(event.toolCallId);
+    });
 
     const resolveCutId = (ctx: ExtensionContext, leafId: string | null): string | null => {
       const ctxEntries = contextSlice(ctx.sessionManager.getBranch());
@@ -131,7 +177,12 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
         if (e.type !== "message") continue;
         const m = e.message as { role: string; toolName?: string };
         if (m.role === "user") return e.id;
-        if (m.role === "toolResult" && m.toolName !== "new_context" && m.toolName !== "history" && !isCodemodeCurateResult(ctxEntries, e)) {
+        if (
+          m.role === "toolResult" &&
+          m.toolName !== "new_context" &&
+          m.toolName !== "history" &&
+          !isCodemodeCurateResult(ctxEntries, e, pureCurateCodemodeIds, mixedBusinessCodemodeIds)
+        ) {
           return findToolOwner(ctxEntries, e)?.id ?? e.id;
         }
       }
@@ -140,9 +191,14 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
 
     const makeBoundary = (win: number, reason: RolloverReason, curated: boolean, sections: HandoffSection[], items: CuratedItem[], firstKeptEntryId: string | null, isTidy: boolean): SessionBoundaryDraft[] => {
       const nextWin = win + 1;
-      const persistedSections = curated
-        ? sections
-        : sections.map((s) => (s.name.toLowerCase() === "next" ? { ...s, name: "Prior Next" } : s));
+      let persistedSections = sections;
+      if (!curated) {
+        const hasNext = sections.some((s) => s.name.toLowerCase() === "next");
+        // Drop any stale Prior Next when renaming a newer Next so details never has duplicate section names (A12)
+        persistedSections = sections
+          .filter((s) => !(hasNext && s.name.toLowerCase() === "prior next"))
+          .map((s) => (s.name.toLowerCase() === "next" ? { ...s, name: "Prior Next" } : s));
+      }
       const summary = fitAndRender({ window: nextWin, previousWindow: win, reason, curated, sections: persistedSections, items, codemodeVarsLine: queryVars(pi) }, cfg.maxHandoffTokens);
       const details: CurateDetails = { kind: CURATE_KIND, version: 1, window: nextWin, reason, curated, sections: persistedSections, items };
       return [
@@ -157,7 +213,6 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
       ];
     };
 
-    /** Keep business custom_messages proposed earlier in the same boundary batch visible AFTER compaction. */
     const mergeBoundary = (eventEntries: readonly SessionBoundaryDraft[], boundary: readonly SessionBoundaryDraft[]): SessionBoundaryDraft[] => {
       const pre: SessionBoundaryDraft[] = [];
       const postBiz: SessionBoundaryDraft[] = [];
@@ -189,6 +244,7 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
       description: "Single-step structured context rollover. Pass keepSections/sections and verbatim-anchor keep/rewrites to schedule a zero-tail fresh window.",
       parameters: NEW_CTX_PARAMS,
       async execute(_id, params, _signal, _onUpdate, ctx) {
+        for (const cmId of activeCodemodeCalls) curateInvokedInCodemode.add(cmId);
         if (isExternal(ctx)) {
           const msg = `new_context refused: model "${ctx.model?.id}" is managed by externalCompactionModels.`;
           return { content: [{ type: "text", text: msg }], details: { status: "refused", reason: msg } };
@@ -201,13 +257,16 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
           const msg = `new_context refused: current context is ~${u.tokens} tokens (minimum ${cfg.minReclaimTokens}); pass userRequested: true only if the user explicitly asked.`;
           return { content: [{ type: "text", text: msg }], details: { status: "refused", reason: msg } };
         }
-        const leafId = ctx.sessionManager.getLeafId();
+        const submitAssistantId = lastAssistantId(branch);
         const built = buildHandoff({
           window: win,
           reason,
           context: contextSlice(branch),
+          branch,
           excludeTypes: cfg.excludeCustomTypes,
-          excludeEntryId: leafId,
+          excludeEntryId: submitAssistantId,
+          pureCurateCallIds: pureCurateCodemodeIds,
+          mixedBusinessCallIds: mixedBusinessCodemodeIds,
           maxHandoffTokens: cfg.maxHandoffTokens,
           codemodeVarsLine: queryVars(pi),
           keepSections: params.keepSections,
@@ -219,7 +278,7 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
           const msg = `new_context refused:\n- ${built.errors.join("\n- ")}`;
           return { content: [{ type: "text", text: msg }], details: { status: "refused", reason: msg } };
         }
-        scheduled = { window: win, reason, leafId, sections: built.sections, items: built.items, summary: built.summary };
+        scheduled = { window: win, reason, leafId: ctx.sessionManager.getLeafId(), sections: built.sections, items: built.items, summary: built.summary };
         setBusy();
         return {
           content: [{ type: "text", text: `Rollover scheduled for window #${win + 1} (${built.sections.length} sections, ${built.items.length} evidence items, ~${estimateTokens(built.summary)} tokens).` }],
@@ -234,6 +293,7 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
       description: "Search, list, or read earlier entries on this branch across windows; id reads re-attach original images.",
       parameters: HISTORY_PARAMS,
       async execute(_id, params, _signal, _onUpdate, ctx) {
+        for (const cmId of activeCodemodeCalls) curateInvokedInCodemode.add(cmId);
         const res = queryHistory(ctx.sessionManager.getBranch(), params, cfg.excludeCustomTypes, cfg.historyReadMaxChars);
         return { content: [{ type: "text", text: res.text }, ...res.images], details: { imageCount: res.images.length } };
       },
@@ -261,7 +321,10 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
     pi.on("turn_end", async (event, ctx) => {
       const committed = commitScheduled(ctx, event, true);
       if (committed) return committed;
-      if (isExternal(ctx) || event.entries.some((e) => e.type === "compaction")) { resetWindow(); return undefined; }
+      if (isExternal(ctx) || ctx.signal?.aborted || event.outcome === "aborted" || event.entries.some((e) => e.type === "compaction")) {
+        resetWindow();
+        return undefined;
+      }
 
       const branch = ctx.sessionManager.getBranch();
       const win = windowOf(branch);
@@ -318,7 +381,7 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
       if (!cfg.idleTidyEnabled || !idleEligible || idleActive || maintAttempt > 0 || scheduled || pendingCommit || isExternal(ctx)) return;
       cancelIdleTimer = scheduleIdle(() => {
         cancelIdleTimer = null;
-        if (scheduled || pendingCommit || idleActive || maintAttempt > 0 || isExternal(ctx)) return;
+        if (scheduled || pendingCommit || idleActive || maintAttempt > 0 || isExternal(ctx) || !ctx.isIdle()) return;
         const u = ctx.getContextUsage();
         if (!u?.tokens || u.tokens < cfg.idleTidyMinContextTokens || u.tokens - 2_000 < cfg.idleTidyMinReclaimTokens) return;
         idleEligible = false;

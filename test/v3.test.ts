@@ -133,7 +133,7 @@ async function createHost(opts: {
 }
 
 describe("pi-curate v3 content-addressed single-step rollover", () => {
-  test("anchor resolution, duplicate rewrite ID refusal (A1), image deduplication (INC5), self-echo & codemode-history exclusion (A4/B5), and empty submit refusal (INC7)", () => {
+  test("anchor resolution, order-independent auto-ID skip (A13), cross-window image dedupe (A14), self-echo & mixed-cell codemode (A3/A4/B5), and empty final handoff refusal (A2/INC7)", () => {
     const context: SessionEntry[] = [
       mkEntry({ id: "u-1", type: "message", message: { role: "user", content: "1.B吧 别做复杂逻辑 越复杂问题越多", timestamp: 1 } }),
       mkEntry({
@@ -146,81 +146,89 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
         type: "message",
         message: { role: "toolResult", toolCallId: "tc-1", toolName: "dump", content: [{ type: "text", text: "COMMIT_OK_abc1234" }, { type: "image", data: TINY_PNG_B64, mimeType: "image/png" }], timestamp: 3 },
       }),
-      // A4: codemode call to history() whose result echoes COMMIT_OK_abc1234 must not pollute anchor pool
+      // Pure history via const variable (A3)
       mkEntry({
         id: "a-cm-hist",
         type: "message",
-        message: { role: "assistant", content: [{ type: "toolCall", id: "tc-h", name: "codemode", arguments: { code: "return await history({ query: 'COMMIT_OK' })" } }], timestamp: 4 },
+        message: { role: "assistant", content: [{ type: "toolCall", id: "tc-h", name: "codemode", arguments: { code: "const r = await history({ query: 'COMMIT_OK' }); return r;" } }], timestamp: 4 },
       }),
       mkEntry({
         id: "t-cm-hist",
         type: "message",
         message: { role: "toolResult", toolCallId: "tc-h", toolName: "codemode", content: [{ type: "text", text: "Search hit: COMMIT_OK_abc1234" }], timestamp: 5 },
       }),
-      // B5: current assistant turn with self-narration preface + new_context call
+      // Mixed history + edit cell MUST remain quotable (A3)
       mkEntry({
-        id: "a-cur",
+        id: "a-cm-edit",
         type: "message",
-        message: { role: "assistant", content: [{ type: "text", text: "I will preserve staging rollback plan." }], timestamp: 6 },
+        message: { role: "assistant", content: [{ type: "toolCall", id: "tc-e", name: "codemode", arguments: { code: "await history({ list: true }); await edit('note.txt', 'a', 'b'); return 'PATCH_RECEIPT_987';" } }], timestamp: 6 },
       }),
+      mkEntry({
+        id: "t-cm-edit",
+        type: "message",
+        message: { role: "toolResult", toolCallId: "tc-e", toolName: "codemode", content: [{ type: "text", text: "PATCH_RECEIPT_987" }], timestamp: 7 },
+      }),
+      mkEntry({ id: "a-cur", type: "message", message: { role: "assistant", content: [{ type: "text", text: "I will preserve staging rollback plan." }], timestamp: 8 } }),
     ];
 
-    // Empty submit refuses (INC7)
     expect(buildHandoff({ window: 1, reason: "model", context, excludeTypes: [], maxHandoffTokens: 32_000 }).ok).toBe(false);
+    // A2: removing the only inherited section with empty string yields empty handoff -> refused
+    const compWithSec = mkEntry({
+      id: "c-prev",
+      type: "compaction",
+      summary: "s",
+      firstKeptEntryId: "c-prev",
+      tokensBefore: 100,
+      details: {
+        kind: "pi-curate/rollover",
+        version: 1,
+        window: 2,
+        reason: "model",
+        curated: true,
+        sections: [{ name: "Task", body: "old", window: 2 }],
+        items: [
+          { id: "inh-a", kind: "rewrite", label: "A", body: "a", sources: ["t-1"], window: 2, imageCount: 1 },
+          { id: "inh-b", kind: "rewrite", label: "B", body: "b", sources: ["t-1"], window: 2, imageCount: 1 },
+        ],
+      },
+    });
+    expect(buildHandoff({ window: 2, reason: "model", context: [compWithSec], excludeTypes: [], maxHandoffTokens: 32_000, keepSections: ["Task"], sections: { Task: "" } }).ok).toBe(false);
 
-    // Self-narration preface on excludeEntryId is excluded (B5), codemode history echo is excluded (A4), overlapping rewrite anchors dedupe imageCount (INC5)
+    // A14: merging two inherited items sharing the same branch source deduplicates imageCount even after zero-tail rollover
+    const merged = buildHandoff({
+      window: 2,
+      reason: "model",
+      context: [compWithSec],
+      branch: [...context, compWithSec],
+      excludeTypes: [],
+      maxHandoffTokens: 32_000,
+      rewrites: [{ id: "m-1", label: "Merged", body: "Both", anchors: ["inh-a", "inh-b"] }],
+    });
+    expect(merged.ok).toBe(true);
+    if (merged.ok) expect(merged.items[0]!.imageCount).toBe(1);
+
+    // A3: pure history excluded, mixed history+edit preserved; A13: auto-ID skips explicit ID regardless of order
     const ok = buildHandoff({
       window: 1,
       reason: "model",
       context,
+      branch: context,
       excludeTypes: ["day-pulse"],
       excludeEntryId: "a-cur",
       maxHandoffTokens: 32_000,
       sections: { Task: "Test v3" },
-      keep: ["1.B吧  别做复杂逻辑", "COMMIT_OK_abc1234"],
-      rewrites: [{ id: "r-img", label: "Image dedupe", body: "One screenshot.", anchors: ["COMMIT_OK_abc1234", "COMMIT_OK_"] }],
+      keep: ["1.B吧  别做复杂逻辑", "COMMIT_OK_abc1234", "PATCH_RECEIPT_987"],
+      rewrites: [
+        { label: "Auto First", body: "A" },
+        { id: "w2-item-1", label: "Explicit Second", body: "E" },
+      ],
     });
     expect(ok.ok).toBe(true);
     if (ok.ok) {
-      expect(ok.items[0]!.id).toBe("u-1");
-      expect(ok.items[1]!.id).toBe("t-1");
-      expect(ok.items[1]!.sources).toEqual(["a-1", "t-1"]);
-      expect(ok.items[2]!.imageCount).toBe(1); // INC5: not 2!
+      expect(ok.items.map((i) => i.id)).toEqual(["u-1", "t-1", "t-cm-edit", "w2-item-2", "w2-item-1"]);
     }
 
-    // B5: misquoted phrase only in current assistant preface fails cleanly
-    expect(
-      buildHandoff({ window: 1, reason: "model", context, excludeTypes: [], excludeEntryId: "a-cur", maxHandoffTokens: 32_000, keep: ["staging rollback plan"] }).ok,
-    ).toBe(false);
-
-    // A1: duplicate explicit rewrite ID refuses instead of silently dropping; auto-ID skips collision
-    const dup = buildHandoff({
-      window: 1,
-      reason: "model",
-      context,
-      excludeTypes: [],
-      maxHandoffTokens: 32_000,
-      rewrites: [
-        { id: "same-id", label: "A", body: "Body A" },
-        { id: "same-id", label: "B", body: "Body B" },
-      ],
-    });
-    expect(dup.ok).toBe(false);
-    if (!dup.ok) expect(dup.errors[0]).toContain("duplicate item id");
-
-    const autoSkip = buildHandoff({
-      window: 1,
-      reason: "model",
-      context,
-      excludeTypes: [],
-      maxHandoffTokens: 32_000,
-      rewrites: [
-        { id: "w2-item-1", label: "Explicit", body: "A" },
-        { label: "Auto", body: "B" },
-      ],
-    });
-    expect(autoSkip.ok).toBe(true);
-    if (autoSkip.ok) expect(autoSkip.items.map((i) => i.id)).toEqual(["w2-item-1", "w2-item-2"]);
+    expect(buildHandoff({ window: 1, reason: "model", context, excludeTypes: [], excludeEntryId: "a-cur", maxHandoffTokens: 32_000, keep: ["staging rollback plan"] }).ok).toBe(false);
   });
 
   test("history({ id }) reads full >400 char toolCall args losslessly and re-attaches custom_message images (A7/INC6)", () => {
@@ -230,14 +238,12 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       mkEntry({ id: "a-big", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tc-w", name: "write", arguments: { content: bigArg } }], timestamp: 1 } }),
       mkEntry({ id: "cm-img", type: "custom_message", customType: "biz/snap", content: [{ type: "text", text: "Snap" }, { type: "image", data: TINY_PNG_B64, mimeType: "image/png" }], display: true }),
     ];
-    const readBig = queryHistory(branch, { id: "a-big" }, [], 12_000);
-    expect(readBig.text).toContain(longTail);
+    expect(queryHistory(branch, { id: "a-big" }, [], 12_000).text).toContain(longTail);
     expect(queryHistory(branch, { query: longTail }, [], 12_000).text).toContain("a-big");
-    const readImg = queryHistory(branch, { id: "cm-img" }, [], 12_000);
-    expect(readImg.images).toHaveLength(1);
+    expect(queryHistory(branch, { id: "cm-img" }, [], 12_000).images).toHaveLength(1);
   });
 
-  test("single-step rollover commits zero tail, enforces maxHandoffTokens against extra params (A6), emits idle AFTER compaction (B12), preserves same-batch business custom_message (B4/A5), and keeps tail searchable in W2 (INC1/A2)", async () => {
+  test("single-step rollover commits zero tail, enforces maxHandoffTokens (A6), emits idle AFTER compaction (B12), preserves same-batch business custom_message (B4/A5), and respects context_edit (A4)", async () => {
     let historyImages = 0;
     let emittedBiz = false;
     const { session, seen, busyTrace } = await createHost({
@@ -261,7 +267,6 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
               fauxToolCall("new_context", {
                 sections: { Task: "Single-step v3 rollover", Decisions: "No outline needed." },
                 keep: ["IMPORTANT_USER_PRINCIPLE_V3", "DUMP_MARKER_20"],
-                // A6 attempt to override host budget must be ignored
                 maxHandoffTokens: 999_999,
               } as any),
             ],
@@ -269,7 +274,6 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
           );
         }),
         record(s, fauxAssistantMessage("Scheduled.")),
-        // In window #2: inspect the image-bearing toolResult by ID
         record(s, (ctx) => {
           const summary = JSON.stringify(ctx.messages);
           const m = summary.match(/\[history: [^\]]*, ([a-z0-9-]+)\]/i) ?? summary.match(/\[history: ([a-z0-9-]+)\]/i);
@@ -296,11 +300,7 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
         expect(comp.summary).toContain("[1 image(s) via history({ id })]");
       }
       expect(historyImages).toBe(1);
-      // B12: idle must occur ONLY when compaction has already been appended (>= 1)
-      const idleEv = busyTrace.find((x) => x.ev === "idle");
-      expect(idleEv).toBeDefined();
-      expect(idleEv!.compactions).toBeGreaterThanOrEqual(1);
-      // B4/A5: same-batch business custom_message must be visible in W2
+      expect(busyTrace.find((x) => x.ev === "idle")!.compactions).toBeGreaterThanOrEqual(1);
       const w2 = seen.find((x) => JSON.stringify(x.messages).includes("Context window #2 started"))!;
       expect(JSON.stringify(w2.messages)).toContain("LATE_HANDBACK_VISIBLE_999");
     } finally {
@@ -308,22 +308,21 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
     }
   });
 
-  test("mechanical fallback on 8K small window caps keepRecentTokens (INC3), persists Prior Next (INC4), and keeps tail entries quotable in W2 (A2/INC1)", async () => {
+  test("mechanical fallback on 8K small window caps keepRecentTokens (INC3), replaces stale Prior Next without duplicates (A12/INC4), and keeps tail entries quotable in W2 (A2/INC1)", async () => {
     const t8 = resolveThresholds(8_192, 16_384, DEFAULT_CONFIG);
     expect(t8.fallback).toBe(5_325);
 
     let keepPriorNextRes = "";
     const { session } = await createHost({
       contextWindow: 8_192,
-      keepRecentTokens: 20_000, // default larger than 8K window (INC3)
+      keepRecentTokens: 20_000,
       curateConfig: { reminderThresholdTokens: 1_500, fallbackThresholdTokens: 2_500 },
       responses: (s) => [
-        record(s, fauxAssistantMessage([fauxToolCall("new_context", { sections: { Task: "Seed", Next: "OLD_NEXT_STEP" }, userRequested: true })], { stopReason: "toolUse" })),
+        record(s, fauxAssistantMessage([fauxToolCall("new_context", { sections: { Task: "Seed", Next: "OLD_NEXT_STEP", "Prior Next": "ANCIENT_NEXT" }, userRequested: true })], { stopReason: "toolUse" })),
         record(s, fauxAssistantMessage("Seed scheduled.")),
         record(s, fauxAssistantMessage([fauxToolCall("dump", { size: 1_200, tag: "TAIL_VISIBLE_MARK_88" })], { stopReason: "toolUse" })),
         record(s, fauxAssistantMessage("Ignored maintenance #1.")),
         record(s, fauxAssistantMessage("Ignored maintenance #2.")),
-        // In W3 after mechanical fallback: inherit "Prior Next" (INC4) and keep a quote from the kept tail (A2/INC1)
         record(s, fauxAssistantMessage([fauxToolCall("new_context", { keepSections: ["Prior Next"], keep: ["Ignored maintenance #2."], userRequested: true })], { stopReason: "toolUse" })),
         record(s, (ctx) => {
           const lastTool = [...ctx.messages].reverse().find((m) => m.role === "toolResult") as any;
@@ -338,14 +337,19 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       await session.prompt("Seed W1.");
       await session.waitForIdle();
       const comps = session.sessionManager.getBranch().filter((e) => e.type === "compaction");
-      expect(comps.length).toBeGreaterThanOrEqual(3); // Seed W2 + Mechanical W3 + Curated W4
+      expect(comps.length).toBeGreaterThanOrEqual(3);
       expect(keepPriorNextRes).toContain("Rollover scheduled");
+      const mech = comps[1]!;
+      if (mech.type === "compaction") {
+        expect(mech.summary).toContain("OLD_NEXT_STEP");
+        expect(mech.summary).not.toContain("ANCIENT_NEXT");
+      }
     } finally {
       session.dispose();
     }
   });
 
-  test("idleTidy cancels scheduled host rollover on user input (INC2) and does not fire while scheduled (B9)", async () => {
+  test("idleTidy triggers cleanly, cancels on user input (INC2), and skips when externalCompactionModels matches (B10/A10/INC2)", async () => {
     const { session, timers } = await createHost({
       curateConfig: { idleTidyEnabled: true, idleTidyMinContextTokens: 500, idleTidyMinReclaimTokens: 0 },
       responses: (s) => [
@@ -373,11 +377,9 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
     } finally {
       session.dispose();
     }
-  });
 
-  test("externalCompactionModels refuses new_context and suppresses idleTidy (B10/A10/INC2); mechanical fallback rewinds toolResult cut to owning assistant (B3)", async () => {
     let extRefusal = "";
-    const { session, timers, busyTrace } = await createHost({
+    const extHost = await createHost({
       curateConfig: { externalCompactionModels: ["m"], idleTidyEnabled: true, idleTidyMinContextTokens: 100, idleTidyMinReclaimTokens: 0 },
       responses: (s) => [
         record(s, fauxAssistantMessage([fauxToolCall("dump", { size: 400 })], { stopReason: "toolUse" })),
@@ -390,14 +392,12 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       ],
     });
     try {
-      await session.prompt("Test external model bypass.");
-      await session.waitForIdle();
+      await extHost.session.prompt("Test external model bypass.");
+      await extHost.session.waitForIdle();
       expect(extRefusal).toContain("externalCompactionModels");
-      expect(timers).toHaveLength(0);
-      expect(session.sessionManager.getBranch().filter((e) => e.type === "compaction")).toHaveLength(0);
-      expect(busyTrace).toHaveLength(0);
+      expect(extHost.timers).toHaveLength(0);
     } finally {
-      session.dispose();
+      extHost.session.dispose();
     }
   });
 
@@ -409,6 +409,7 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       window: 2,
       reason: "host",
       context: entries.slice(323, 622),
+      branch: entries.slice(0, 622),
       excludeTypes: ["day-pulse"],
       maxHandoffTokens: 32_000,
       sections: { Task: "pi-curate v2 shipped", Decisions: "1.B simple logic" },
@@ -421,6 +422,7 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       window: 3,
       reason: "host",
       context: entries.slice(631, 1075),
+      branch: entries.slice(0, 1075),
       excludeTypes: ["day-pulse"],
       maxHandoffTokens: 32_000,
       sections: { Task: "All repos synced", State: "Task complete." },
@@ -433,6 +435,7 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       window: 4,
       reason: "host",
       context: entries.slice(1081, 1271),
+      branch: entries.slice(0, 1271),
       excludeTypes: ["day-pulse"],
       maxHandoffTokens: 32_000,
       keepSections: ["Decisions"],

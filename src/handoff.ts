@@ -118,17 +118,25 @@ export function resolveThresholds(physicalWindow: number, reserveTokens: number,
 export const isCurateDetails = (d: unknown): d is CurateDetails =>
   Boolean(d && typeof d === "object" && (d as { kind?: unknown }).kind === CURATE_KIND);
 
-export function isCodemodeCurateCode(args: unknown): boolean {
+/** Static fallback detector for persisted codemode calls (when live tool_execution tracking is absent, e.g. after restart). */
+export function isPureCodemodeCurateArgs(args: unknown): boolean {
   const rec = args && typeof args === "object" ? (args as { code?: unknown }) : null;
   if (!rec || typeof rec.code !== "string") return false;
-  const trimmed = rec.code.replace(/^\s*(\/\/[^\n]*\n|\s)*/g, "");
-  return /^(?:return\s+)?(?:await\s+)?(?:tools\.)?(?:new_context|history)\s*\(/.test(trimmed);
+  const code = rec.code.trim();
+  if (!/\b(?:new_context|history)\s*\(/.test(code)) return false;
+  // Never treat cells that perform file/shell/other tool side effects as pure curate protocol calls.
+  if (/\b(?:read|edit|write|modify|trash|grep|find|ffind|mcp|ask|advisor)\b|\$\s*[(`]/.test(code)) return false;
+  return true;
 }
 
-export function extractText(content: unknown, opts?: { excludeCurateCalls?: boolean; maxToolArgs?: number }): string {
+export function extractText(
+  content: unknown,
+  opts?: { excludeCurateCalls?: boolean; excludedCallIds?: ReadonlySet<string>; maxToolArgs?: number },
+): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   const excludeCalls = opts?.excludeCurateCalls ?? false;
+  const excludedIds = opts?.excludedCallIds;
   const maxArgs = opts?.maxToolArgs;
   return content
     .map((p) => {
@@ -136,11 +144,13 @@ export function extractText(content: unknown, opts?: { excludeCurateCalls?: bool
       const b = p as Record<string, unknown>;
       if (b.type === "text" && typeof b.text === "string") return b.text;
       if (b.type === "toolCall" && typeof b.name === "string") {
-        const rawArgs = JSON.stringify(b.arguments ?? {});
+        const callId = typeof b.id === "string" ? b.id : "";
         if (excludeCalls) {
           if (b.name === "new_context" || b.name === "history") return "";
-          if (b.name === "codemode" && isCodemodeCurateCode(b.arguments)) return "";
+          if (callId && excludedIds?.has(callId)) return "";
+          if (b.name === "codemode" && isPureCodemodeCurateArgs(b.arguments)) return "";
         }
+        const rawArgs = JSON.stringify(b.arguments ?? {});
         const renderedArgs = maxArgs !== undefined && rawArgs.length > maxArgs ? `${rawArgs.slice(0, maxArgs)}…` : rawArgs;
         return `[toolCall:${b.name}] ${renderedArgs}`;
       }
@@ -165,7 +175,10 @@ export const entryImages = (e: SessionEntry): ImageBlock[] =>
       ? extractImages(e.content)
       : [];
 
-export const entryText = (e: SessionEntry, opts?: { excludeCurateCalls?: boolean; maxToolArgs?: number }): string =>
+export const entryText = (
+  e: SessionEntry,
+  opts?: { excludeCurateCalls?: boolean; excludedCallIds?: ReadonlySet<string>; maxToolArgs?: number },
+): string =>
   e.type === "message"
     ? extractText((e.message as { content?: unknown }).content, opts)
     : e.type === "custom_message"
@@ -206,24 +219,35 @@ export function findToolOwner(entries: readonly SessionEntry[], tr: SessionEntry
   return undefined;
 }
 
-export function isCodemodeCurateResult(entries: readonly SessionEntry[], tr: SessionEntry): boolean {
+export function isCodemodeCurateResult(
+  entries: readonly SessionEntry[],
+  tr: SessionEntry,
+  pureCurateCallIds?: ReadonlySet<string>,
+  mixedBusinessCallIds?: ReadonlySet<string>,
+): boolean {
   if (tr.type !== "message" || tr.message.role !== "toolResult" || tr.message.toolName !== "codemode") return false;
-  const callId = (tr.message as { toolCallId?: string }).toolCallId;
+  const callId = (tr.message as { toolCallId?: string }).toolCallId ?? "";
+  if (callId && mixedBusinessCallIds?.has(callId)) return false;
+  if (callId && pureCurateCallIds?.has(callId)) return true;
+  const details = (tr.message as { details?: { terminalControl?: unknown; touchedPaths?: unknown[]; facts?: { edits?: unknown[]; writes?: unknown[]; commands?: unknown[] } } }).details;
+  if (Array.isArray(details?.touchedPaths) && details.touchedPaths.length > 0) return false;
+  if (details?.terminalControl === "new_context") return true;
   const owner = findToolOwner(entries, tr);
   if (!owner || owner.type !== "message" || owner.message.role !== "assistant" || !Array.isArray(owner.message.content)) return false;
-  const details = (tr.message as { details?: { terminalControl?: unknown } }).details;
-  if (details?.terminalControl === "new_context") return true;
   const tc = owner.message.content.find((p) => p.type === "toolCall" && p.id === callId);
   if (!tc || tc.type !== "toolCall" || tc.name !== "codemode") return false;
-  return isCodemodeCurateCode(tc.arguments);
+  return isPureCodemodeCurateArgs(tc.arguments);
 }
 
 export function buildHandoff(params: {
   window: number;
   reason: RolloverReason;
   context: readonly SessionEntry[];
+  branch?: readonly SessionEntry[];
   excludeTypes: readonly string[];
   excludeEntryId?: string | null;
+  pureCurateCallIds?: ReadonlySet<string>;
+  mixedBusinessCallIds?: ReadonlySet<string>;
   maxHandoffTokens: number;
   codemodeVarsLine?: string | null;
   keepSections?: readonly string[];
@@ -234,27 +258,23 @@ export function buildHandoff(params: {
   const prev = params.context[0]?.type === "compaction" && isCurateDetails(params.context[0].details) ? params.context[0].details : null;
   const inhSec = new Map((prev?.sections ?? []).map((s) => [s.name, s]));
   const inhItem = new Map((prev?.items ?? []).map((it) => [it.id, it]));
+  const fullBranch = params.branch ?? params.context;
+  const branchById = new Map(fullBranch.map((e) => [e.id, e]));
 
-  const hasContent =
-    (params.keepSections?.length ?? 0) > 0 ||
-    Object.values(params.sections ?? {}).some((v) => String(v ?? "").trim().length > 0) ||
-    (params.keep?.length ?? 0) > 0 ||
-    (params.rewrites?.length ?? 0) > 0;
-  if (!hasContent) {
-    return { ok: false, errors: ["new_context requires at least one of keepSections, sections, keep, or rewrites (v3 is single-step; no outline preview needed)"] };
-  }
-
+  const textOpts = { excludeCurateCalls: true, excludedCallIds: params.pureCurateCallIds };
   const indexed = params.context
     .filter((e) => {
       if (e.type === "compaction" || e.id === params.excludeEntryId || isExcludedCustom(e, params.excludeTypes)) return false;
       if (e.type === "message") {
         const m = e.message as { role: string; toolName?: string };
-        if (m.role === "toolResult" && (m.toolName === "new_context" || m.toolName === "history" || isCodemodeCurateResult(params.context, e))) return false;
+        if (m.role === "toolResult" && (m.toolName === "new_context" || m.toolName === "history" || isCodemodeCurateResult(params.context, e, params.pureCurateCallIds, params.mixedBusinessCallIds))) {
+          return false;
+        }
       }
-      return entryText(e, { excludeCurateCalls: true }).trim().length > 0;
+      return entryText(e, textOpts).trim().length > 0;
     })
     .map((e) => {
-      const text = entryText(e, { excludeCurateCalls: true });
+      const text = entryText(e, textOpts);
       return { e, role: entryRole(e), text, normText: norm(text) };
     });
 
@@ -290,7 +310,16 @@ export function buildHandoff(params: {
     if (hits.length === 1) return { kind: "entries" as const, hits };
     if (allowMulti) return { kind: "entries" as const, hits: hits.slice(-5) };
     const users = hits.filter((x) => x.role === "user");
-    return users.length === 1 ? { kind: "entries" as const, hits: users } : { kind: "ambiguous" as const, hits };
+    if (users.length === 1) return { kind: "entries" as const, hits: users };
+    // If the quote matched exactly one toolResult and its own owning assistant call, keep the toolResult (which already bundles its owner).
+    if (hits.length === 2) {
+      const tr = hits.find((x) => x.e.type === "message" && x.e.message.role === "toolResult");
+      const other = hits.find((x) => x !== tr);
+      if (tr && other && findToolOwner(params.context, tr.e)?.id === other.e.id) {
+        return { kind: "entries" as const, hits: [tr] };
+      }
+    }
+    return { kind: "ambiguous" as const, hits };
   };
 
   const items: CuratedItem[] = [];
@@ -310,7 +339,7 @@ export function buildHandoff(params: {
       seen.add(h.e.id);
       const owner = findToolOwner(params.context, h.e);
       const imgs = entryImages(h.e).length;
-      const body = owner ? `${entryText(owner, { excludeCurateCalls: true, maxToolArgs: 400 })}\n${h.text}` : h.text;
+      const body = owner ? `${entryText(owner, { ...textOpts, maxToolArgs: 400 })}\n${h.text}` : h.text;
       items.push({
         id: h.e.id,
         kind: "verbatim",
@@ -323,6 +352,11 @@ export function buildHandoff(params: {
     }
   }
 
+  // Reserve all explicit rewrite IDs up front so earlier auto-generated IDs never collide with them (A13)
+  const reservedExplicitIds = new Set(
+    (params.rewrites ?? []).map((rw) => rw.id?.trim().slice(0, 48)).filter((id): id is string => Boolean(id)),
+  );
+
   let seq = 1;
   for (const rw of params.rewrites ?? []) {
     const label = String(rw.label ?? "").trim();
@@ -332,27 +366,22 @@ export function buildHandoff(params: {
       continue;
     }
     const sources: string[] = [];
-    const imgCountBySource = new Map<string, number>();
-    let inhFallbackImgs = 0;
+    let unbackedInhImgs = 0;
+    const seenUnbackedInh = new Set<string>();
     for (const a of rw.anchors ?? []) {
       const r = resolve(a, true);
       if (r.kind === "miss") errors.push(`rewrites("${label}"): anchor not found: "${a.slice(0, 60)}"`);
       else if (r.kind === "inherited") {
         sources.push(...r.item.sources);
-        if (r.item.sources.length === 0) inhFallbackImgs += r.item.imageCount ?? 0;
-        else {
-          for (const sid of r.item.sources) {
-            const se = params.context.find((e) => e.id === sid);
-            if (se) imgCountBySource.set(sid, entryImages(se).length);
-          }
-          if ([...r.item.sources].every((sid) => !imgCountBySource.has(sid))) inhFallbackImgs += r.item.imageCount ?? 0;
+        if (r.item.sources.length === 0 && !seenUnbackedInh.has(r.item.id)) {
+          seenUnbackedInh.add(r.item.id);
+          unbackedInhImgs += r.item.imageCount ?? 0;
         }
       } else if (r.kind === "entries") {
         for (const h of r.hits) {
           const owner = findToolOwner(params.context, h.e);
           if (owner) sources.push(owner.id);
           sources.push(h.e.id);
-          imgCountBySource.set(h.e.id, entryImages(h.e).length);
         }
       }
     }
@@ -367,15 +396,24 @@ export function buildHandoff(params: {
     } else {
       do {
         id = `w${nextWin}-item-${seq++}`;
-      } while (seen.has(id));
+      } while (seen.has(id) || reservedExplicitIds.has(id));
     }
     seen.add(id);
-    const totalImgs = [...imgCountBySource.values()].reduce((a, b) => a + b, inhFallbackImgs);
-    items.push({ id, kind: "rewrite", label, body: truncateTokens(body, 3_000), sources: [...new Set(sources)], window: nextWin, ...(totalImgs > 0 ? { imageCount: totalImgs } : {}) });
+    const uniqueSources = [...new Set(sources)];
+    // Count original images directly from deduplicated branch entries (accurate across zero-tail rollovers, A14)
+    let totalImgs = unbackedInhImgs;
+    for (const sid of uniqueSources) {
+      const se = branchById.get(sid);
+      if (se) totalImgs += entryImages(se).length;
+    }
+    items.push({ id, kind: "rewrite", label, body: truncateTokens(body, 3_000), sources: uniqueSources, window: nextWin, ...(totalImgs > 0 ? { imageCount: totalImgs } : {}) });
   }
 
   if (errors.length > 0) return { ok: false, errors };
   const sections = [...secMap.values()];
+  if (sections.length === 0 && items.length === 0) {
+    return { ok: false, errors: ["new_context requires at least one surviving section or evidence item (v3 is single-step; no outline preview needed)"] };
+  }
   const base = { window: nextWin, previousWindow: params.window, reason: params.reason, curated: true, sections, items, codemodeVarsLine: null };
   if (estimateTokens(renderSummary(base)) > params.maxHandoffTokens) {
     return { ok: false, errors: [`handoff exceeds ${params.maxHandoffTokens} token budget; trim sections or kept items`] };
