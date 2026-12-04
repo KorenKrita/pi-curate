@@ -230,7 +230,7 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
       scheduled = null;
       maintAttempt = 0;
       idleActive = false;
-      if (isExternal(ctx) || event.entries.some((e) => e.type === "compaction")) { setBusy(); return undefined; }
+      if (isExternal(ctx) || event.entries.some((e) => e.type === "compaction") || windowOf(ctx.sessionManager.getBranch()) !== p.window) { setBusy(); return undefined; }
       const aborted = Boolean(ctx.signal?.aborted) || event.outcome === "aborted";
       if (onlyFallback ? (aborted || event.outcome !== "completed") : (aborted && p.reason !== "user")) { setBusy(); return undefined; }
       pendingCommit = true;
@@ -348,17 +348,22 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
         const last = context[0]?.type === "compaction" && isCurateDetails(context[0].details) ? context[0].details : null;
         const effKeepRecent = pw > 0 ? Math.min(keepRecentTokens, Math.floor(pw * 0.25)) : keepRecentTokens;
         let acc = 0;
-        let cutId: string | null = null;
+        let cutIdx = -1;
         for (let i = context.length - 1; i >= 1; i--) {
           acc += estimateTokens(JSON.stringify(context[i]));
-          if (acc >= effKeepRecent) {
-            const candidate = context[i]!;
-            const owner = findToolOwner(context, candidate);
-            cutId = owner && context.indexOf(owner) >= 1 ? owner.id : candidate.id;
-            break;
+          if (acc >= effKeepRecent) { cutIdx = i; break; }
+        }
+        if (cutIdx < 1) { setBusy(); return undefined; }
+        // Rewind cutIdx past any assistant owner of toolResults in the kept tail (even across intervening custom entries, B9).
+        for (let i = cutIdx; i < context.length; i++) {
+          const owner = findToolOwner(context, context[i]!);
+          if (owner) {
+            const oi = context.indexOf(owner);
+            if (oi >= 1 && oi < cutIdx) cutIdx = oi;
           }
         }
-        if (!cutId) { setBusy(); return undefined; }
+        const cutId = context[cutIdx]!.id;
+        scheduled = null;
         maintExhaustedWin = win;
         pendingCommit = true;
         setBusy();
