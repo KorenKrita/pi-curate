@@ -6,13 +6,19 @@ Minimal, model-curated structured context rollovers for Pi (`new_context` + `his
 
 No outline preview, no `draftId`, no pagination. Because the full current window is already in front of the model, `new_context` commits in a single step using content-addressed anchors (just like `edit()`):
 
-- **`new_context({ keepSections?, sections?, keep?, rewrites?, userRequested? })`**:
-  - Everything not explicitly included in `keepSections`, `sections`, `keep`, or `rewrites` (including inherited items/sections) is dropped from the fresh window and remains accessible via `history()`.
+- **Default retention rule**:
+  - **Human `user` messages** (excluding machine callbacks such as `Delegated task ...`, `Background job ...`, `[T3 Code: ...]`, `Context handoff (`, `Attached image(s) from tool result:`, `[note-context]`, `[pi-curate]`): auto-kept verbatim (with `<skill>` blocks folded to `[skill: name]`) and snowballed across future windows (`carry=user`), unless explicitly replaced or dropped.
+  - **Everything else** (assistant replies, tool calls/results, machine callbacks, non-`carry=user` inherited items/sections): dropped by default and never snowballs unless explicitly kept or rewritten.
+- **`new_context({ keepSections?, sections?, keep?, rewrites?, replaceUserItems?, dropUserItems?, userRequested? })`**:
+  - Empty calls (`new_context({})`) are rejected with a roster of current carried/human user items. Unknown parameters are rejected.
   - `keepSections`: inherited section names from the prior window to carry verbatim.
   - `sections`: summary sections (`Task`, `State`, `Decisions`, `Next`, `Refs`, or custom names; empty string omits). No direct history ID.
-  - `keep`: inherited item IDs or exact 10–35 char verbatim quotes from the current window to preserve verbatim (expanded `<skill>` blocks on user turns fold to `[skill: name]`; newly kept entries over `maxKeepItemTokens` are rejected with a head/tail preview outside forced fallback).
-  - `rewrites`: `{ id?, label, body, anchors }` condensed artifacts/milestones citing backing entries via quotes, inherited IDs, or readable earlier-window branch IDs (`anchors` required; use `sections` for unbacked notes).
-  - Normal standalone submissions commit a zero-tail rollover (`firstKeptEntryId: null`), while preserving any late-arriving user/business entries and rewinding past all visible tool owners.
+  - `keep`: short exact quotes (10–35 chars from this window) or inherited IDs for assistant/tool/machine entries to preserve verbatim (human `user` messages are auto-kept and deduplicated if listed).
+  - `rewrites`: `{ id?, label, body, anchors }` — distill work/tool/assistant evidence and attach `[history: id]` (`anchors` required, supports readable earlier-window IDs). Never suppresses cited user originals and does not snowball.
+  - `replaceUserItems`: `{ id?, label, body, targets, anchors? }` — `targets` (required, each uniquely matching 1 carried/human user item by ID, exact text, or unique quote) are replaced by a self-contained model note (`kind=rewrite carry=user note=model`) that keeps snowballing; optional `anchors` cite extra non-replaced context (such as an assistant options turn).
+  - `dropUserItems`: `string[]` — remove obsolete/trivial carried/human user items from future rollovers (each must uniquely match 1 user item; raw history stays intact).
+  - Oversized single verbatim items (> `maxKeepItemTokens`, default 2,000) and over-budget handoffs (> `maxHandoffTokens`, default 32,000) are rejected with previews/breakdowns during normal rollovers, and gracefully truncated/trimmed (evicting non-user items before oldest user-carried items, with a top-level header notice) during forced/mechanical fallback.
+  - Soft reminders, maintenance requests, and idle tidy prompts include a compact rules cheat-sheet, runnable example, and pre-flight list of any oversized user items.
 - **`history({ id, offset? } | { query, window?, order? } | { list: true, window?, order? }, limit?, offset?)`**: lossless cross-window inspection across the current branch (newest-first by default; respects `context_edit(null)`, reads `bashExecution` output, and re-attaches original images on page 1).
 - **`/context`**: display current window number, token usage, and effective soft/hard thresholds.
 

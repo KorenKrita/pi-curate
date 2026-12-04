@@ -1,10 +1,11 @@
 import { findCutPoint, type ContextEditEntry, type ExtensionAPI, type ExtensionContext, type SessionBoundaryDraft, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
-  applyContextEdits, buildHandoff, collectContextEdits, CURATE_KIND, estimateTokens, findToolOwner, fitAndRender,
-  isCodemodeCurateResult, isCurateDetails, isExcludedCustom, loadConfig, queryHistory, readCompactionSettings,
-  resolveThresholds, windowOfBranch, type CurateConfig, type CuratedItem, type CurateDetails, type HandoffSection,
-  type RolloverReason,
+  applyContextEdits, buildHandoff, buildUserRoster, collectContextEdits, CURATE_KIND, entryImages, entryText,
+  estimateTokens, findToolOwner, firstLine, fitItemsAndRender, foldSkillBlocks, isCodemodeCurateResult,
+  isCurateDetails, isExcludedCustom, isHumanUserEntry, loadConfig, normalizeInheritedItem, queryHistory,
+  readCompactionSettings, resolveThresholds, truncateTokens, windowOfBranch, type CurateConfig, type CuratedItem,
+  type CurateDetails, type HandoffSection, type RolloverReason,
 } from "./handoff.ts";
 
 const CT = {
@@ -16,18 +17,61 @@ const CT = {
 } as const;
 
 const GUIDANCE_BODY = `## Context rollover and history
-- \`new_context({ keepSections?, sections?, keep?, rewrites?, userRequested? })\`: single-step zero-tail rollover (no preview/outline). Everything not explicitly passed in \`keepSections\`/\`sections\`/\`keep\`/\`rewrites\` (including inherited items/sections) is dropped from the fresh window and remains retrievable only via \`history()\`.
-- Put general overview notes in \`sections\` (no direct history ID). Put distilled artifacts/logs/images that the next window may need to inspect verbatim via \`[history: id]\` in \`rewrites\` (\`{ id?, label, body, anchors }\`, anchors required). Use \`keep\` for short verbatim entries (inherited IDs or exact 10–35 char quotes from this window).
-- \`history({ id, offset? } | { query, window?, order? } | { list: true, window?, order? })\`: inspect earlier entries across windows (newest-first by default); \`history({ id })\` re-attaches original images on page 1. During idle tidy, never resume prior work.`;
+- \`new_context(...)\`: single-step zero-tail rollover into a fresh window (no preview/outline; empty call \`new_context({})\` is rejected and lists current user items). Anything not carried below leaves the window and stays readable via \`history()\`.
+- **Default retention rule**:
+  - **Human \`user\` messages**: auto-kept verbatim (with \`<skill>\` folded) and snowballed across windows (\`carry=user\`), unless replaced via \`replaceUserItems\` or removed via \`dropUserItems\`.
+  - **Everything else** (assistant replies, tool calls/results, machine callbacks, non-\`carry=user\` inherited items/sections): dropped by default and never snowballs unless explicitly kept or rewritten.
+- **Fields**:
+  - \`sections\` / \`keepSections\`: high-level handoff notes (\`Task\`, \`State\`, \`Decisions\`, \`Next\`, \`Refs\`; no direct history IDs).
+  - \`keep\`: short exact quotes (10–35 chars from this window) or inherited IDs for assistant/tool/machine entries to keep verbatim (human \`user\` messages are auto-kept and never needed here).
+  - \`rewrites\`: \`[{ id?, label, body, anchors }]\` — distill work/tool evidence and attach \`[history: id]\`. Never removes cited user messages and does NOT snowball.
+  - \`replaceUserItems\`: \`[{ id?, label, body, targets, anchors? }]\` — \`targets\` (required, each uniquely matching 1 carried/human user item) are replaced by your self-contained model note (\`kind=rewrite carry=user note=model\`), which keeps snowballing; optional \`anchors\` cite extra context (e.g. an assistant options list when condensing a short reply like "3").
+  - \`dropUserItems\`: \`["<id or exact quote>", ...]\` — remove obsolete/trivial user items from the snowball (history stays intact).
+- \`history({ id, offset? } | { query, window?, order? } | { list: true, window?, order? })\`: inspect earlier windows (newest-first; page-1 images). During idle tidy, never resume prior work.`;
 const GUIDANCE_TAGGED = `<pi_curate>\n${GUIDANCE_BODY}\n</pi_curate>`;
 
-const NEW_CTX_PARAMS = Type.Object({
-  keepSections: Type.Optional(Type.Array(Type.String())),
-  sections: Type.Optional(Type.Record(Type.String(), Type.String())),
-  keep: Type.Optional(Type.Array(Type.String())),
-  rewrites: Type.Optional(Type.Array(Type.Object({ id: Type.Optional(Type.String()), label: Type.String(), body: Type.String(), anchors: Type.Array(Type.String()) }))),
-  userRequested: Type.Optional(Type.Boolean()),
-});
+const CHEAT_SHEET = [
+  "Rules: human user messages auto-keep & snowball (carry=user); everything else (assistant/tools/callbacks/non-user inherited items) drops unless passed.",
+  "Use sections for overview, rewrites for work/tool evidence (never removes users), replaceUserItems ({ targets, anchors?, label, body }) to condense/merge user items, dropUserItems to remove trivial user items.",
+  'Minimal example: new_context({ sections: { Task: "...", State: "...", Decisions: "...", Next: "...", Refs: "..." } })',
+].join("\n");
+
+const NEW_CTX_PARAMS = Type.Object(
+  {
+    keepSections: Type.Optional(Type.Array(Type.String(), { description: "Inherited section names from the prior window to keep verbatim." })),
+    sections: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "High-level summary sections (Task, State, Decisions, Next, Refs). Empty string omits a section." })),
+    keep: Type.Optional(Type.Array(Type.String(), { description: "Short exact quotes (10–35 chars) or inherited IDs for assistant/tool/machine entries to keep verbatim. Human user messages are auto-kept and never needed here." })),
+    rewrites: Type.Optional(
+      Type.Array(
+        Type.Object(
+          {
+            id: Type.Optional(Type.String({ description: "Optional explicit ID." })),
+            label: Type.String({ description: "Short title (required)." }),
+            body: Type.String({ description: "Distilled work/tool summary (required, non-empty). Never removes cited user items and does not snowball." }),
+            anchors: Type.Array(Type.String(), { description: "Required backing anchors (exact quotes, inherited IDs, or readable earlier-window IDs)." }),
+          },
+        ),
+        { description: "Distill work/tool/assistant evidence and attach [history: id]. Never removes cited user messages and does not snowball." },
+      ),
+    ),
+    replaceUserItems: Type.Optional(
+      Type.Array(
+        Type.Object(
+          {
+            id: Type.Optional(Type.String({ description: "Optional explicit ID." })),
+            label: Type.String({ description: "Short title (required)." }),
+            body: Type.String({ description: "Self-contained model note replacing the targeted user item(s); carries across windows as kind=rewrite carry=user note=model." }),
+            targets: Type.Array(Type.String(), { description: "Required list of carried/human user items to replace (each must uniquely match 1 user item by ID, exact text, or unique quote; automatically added to sources)." }),
+            anchors: Type.Optional(Type.Array(Type.String(), { description: "Optional extra non-replaced context to cite in [history: ...] (e.g. the assistant options turn for a short reply like \"3\")." })),
+          },
+        ),
+        { description: "Replace/condense carried human user items into a self-contained snowballed note." },
+      ),
+    ),
+    dropUserItems: Type.Optional(Type.Array(Type.String(), { description: "Remove obsolete/trivial carried human user items from future rollovers (each must uniquely match 1 user item; raw history stays intact)." })),
+    userRequested: Type.Optional(Type.Boolean({ description: "Set true only when the user explicitly asked to roll over now." })),
+  },
+);
 
 const HISTORY_PARAMS = Type.Object({
   id: Type.Optional(Type.String()),
@@ -38,6 +82,38 @@ const HISTORY_PARAMS = Type.Object({
   window: Type.Optional(Type.Number()),
   order: Type.Optional(Type.Union([Type.Literal("newest"), Type.Literal("oldest")])),
 });
+
+const ALLOWED_TOP_KEYS = new Set(["keepSections", "sections", "keep", "rewrites", "replaceUserItems", "dropUserItems", "userRequested"]);
+const ALLOWED_RW_KEYS = new Set(["id", "label", "body", "anchors"]);
+const ALLOWED_REP_KEYS = new Set(["id", "label", "body", "targets", "anchors"]);
+
+function validateRawParams(raw: unknown): string[] {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return ["new_context expects an object argument"];
+  const obj = raw as Record<string, unknown>;
+  const errs: string[] = [];
+  for (const k of Object.keys(obj)) {
+    if (!ALLOWED_TOP_KEYS.has(k)) errs.push(`unknown parameter "${k}"`);
+  }
+  if (Array.isArray(obj["rewrites"])) {
+    obj["rewrites"].forEach((item, idx) => {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        for (const k of Object.keys(item as Record<string, unknown>)) {
+          if (!ALLOWED_RW_KEYS.has(k)) errs.push(`rewrites[${idx}]: unknown field "${k}"`);
+        }
+      }
+    });
+  }
+  if (Array.isArray(obj["replaceUserItems"])) {
+    obj["replaceUserItems"].forEach((item, idx) => {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        for (const k of Object.keys(item as Record<string, unknown>)) {
+          if (!ALLOWED_REP_KEYS.has(k)) errs.push(`replaceUserItems[${idx}]: unknown field "${k}"`);
+        }
+      }
+    });
+  }
+  return errs;
+}
 
 export type ScheduleIdle = (cb: () => void, ms: number) => () => void;
 const defaultSchedule: ScheduleIdle = (cb, ms) => {
@@ -118,6 +194,7 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
       branchLen: number;
       sections: HandoffSection[];
       items: CuratedItem[];
+      omittedUserCarryIds: string[];
       sourceIds: Set<string>;
       summary: string;
     } | null = null;
@@ -131,7 +208,6 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
     let idleReqId = 0;
     let lastBusy = false;
 
-    // Live tracking of outer codemode calls that invoked new_context/history so we never guess by regex (A3/A5)
     const activeCodemodeCalls = new Set<string>();
     const curateInvokedInCodemode = new Set<string>();
     const pureCurateCodemodeIds = new Set<string>();
@@ -169,6 +245,18 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
     const physWindow = (ctx: ExtensionContext, u: { contextWindow?: number } | null | undefined) =>
       (u?.contextWindow && u.contextWindow > 0 ? u.contextWindow : ctx.model?.contextWindow) ?? 0;
     const isExternal = (ctx: ExtensionContext) => Boolean(ctx.model?.id && cfg.externalCompactionModels.includes(ctx.model.id));
+
+    const preflightBlock = (branch: readonly SessionEntry[]): string => {
+      const roster = buildUserRoster(contextSlice(branch), branch, cfg.maxKeepItemTokens, cfg.maxHandoffTokens, false);
+      const notes = [`User snowball: ${roster.count} item(s) (~${roster.totalTokens}t / ${cfg.maxHandoffTokens}t budget).`];
+      if (roster.oversized.length > 0) {
+        notes.push(
+          "Oversized user items (> limit; handle with replaceUserItems or dropUserItems):",
+          ...roster.oversized.slice(0, 5).map((o) => `  - [${o.id}] (~${o.tokens}t) ${o.preview}`),
+        );
+      }
+      return `${CHEAT_SHEET}\n${notes.join("\n")}`;
+    };
 
     pi.on("tool_execution_start", (event) => {
       if (event.toolName === "codemode") activeCodemodeCalls.add(event.toolCallId);
@@ -218,20 +306,19 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
       return ctxEntries[cutIdx]!.id;
     };
 
-    const makeBoundary = (win: number, reason: RolloverReason, curated: boolean, sections: HandoffSection[], items: CuratedItem[], firstKeptEntryId: string | null, isTidy: boolean): SessionBoundaryDraft[] => {
+    const makeBoundary = (win: number, reason: RolloverReason, curated: boolean, sections: HandoffSection[], items: CuratedItem[], firstKeptEntryId: string | null, isTidy: boolean, omittedUserCarryIds?: readonly string[]): SessionBoundaryDraft[] => {
       const nextWin = win + 1;
       let persistedSections = sections;
       if (!curated) {
         const hasNext = sections.some((s) => s.name.toLowerCase() === "next");
-        // Drop any stale Prior Next when renaming a newer Next so details never has duplicate section names (A12)
         persistedSections = sections
           .filter((s) => !(hasNext && s.name.toLowerCase() === "prior next"))
           .map((s) => (s.name.toLowerCase() === "next" ? { ...s, name: "Prior Next" } : s));
       }
-      const summary = fitAndRender({ window: nextWin, previousWindow: win, reason, curated, sections: persistedSections, items, codemodeVarsLine: queryVars(pi) }, cfg.maxHandoffTokens);
-      const details: CurateDetails = { kind: CURATE_KIND, version: 1, window: nextWin, reason, curated, sections: persistedSections, items };
+      const fitted = fitItemsAndRender({ window: nextWin, previousWindow: win, reason, curated, sections: persistedSections, items, codemodeVarsLine: queryVars(pi), omittedUserCarryIds }, cfg.maxHandoffTokens);
+      const details: CurateDetails = { kind: CURATE_KIND, version: 1, carryVersion: 2, window: nextWin, reason, curated, sections: persistedSections, items: fitted.items };
       return [
-        { type: "compaction", summary, firstKeptEntryId, details },
+        { type: "compaction", summary: fitted.summary, firstKeptEntryId, details },
         {
           type: "custom_message",
           customType: isTidy ? CT.tidyCont : CT.cont,
@@ -263,7 +350,6 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
       idleActive = false;
       const branch = ctx.sessionManager.getBranch();
       if (isExternal(ctx) || event.entries.some((e) => e.type === "compaction") || windowOf(branch) !== p.window) { setBusy(); return undefined; }
-      // Decline commit if any context_edit persisted since scheduling (e.g. during turn_end) or in the same batch mutated/hid a source (INC1).
       const postScheduleEdits = branch.slice(p.branchLen);
       const invalidated =
         postScheduleEdits.some((e) => e.type === "context_edit" && p.sourceIds.has(e.targetId)) ||
@@ -275,13 +361,14 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
       if (onlyFallback ? (aborted || event.outcome !== "completed") : (aborted && p.reason !== "user")) { setBusy(); return undefined; }
       pendingCommit = true;
       setBusy();
-      return { entries: mergeBoundary(event.entries, makeBoundary(p.window, p.reason, true, p.sections, p.items, resolveCutId(ctx, p.leafId, event.entries), wasTidy)), continue: true };
+      return { entries: mergeBoundary(event.entries, makeBoundary(p.window, p.reason, true, p.sections, p.items, resolveCutId(ctx, p.leafId, event.entries), wasTidy, p.omittedUserCarryIds)), continue: true };
     };
 
     pi.registerTool({
       name: "new_context",
       label: "New Context",
-      description: "Single-step structured context rollover. Pass keepSections/sections and verbatim-anchor keep/rewrites to schedule a zero-tail fresh window.",
+      description:
+        "Single-step zero-tail rollover into a fresh window (no outline preview). Human user messages are auto-kept and snowball across windows (carry=user) unless replaced via replaceUserItems or removed via dropUserItems. Assistant replies, tool calls/results, machine callbacks, and non-carry=user inherited items drop by default unless explicitly passed in sections/keep/rewrites.",
       parameters: NEW_CTX_PARAMS,
       async execute(_id, params, _signal, _onUpdate, ctx) {
         for (const cmId of activeCodemodeCalls) curateInvokedInCodemode.add(cmId);
@@ -289,10 +376,29 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
           const msg = `new_context refused: model "${ctx.model?.id}" is managed by externalCompactionModels.`;
           return { content: [{ type: "text", text: msg }], details: { status: "refused", reason: msg } };
         }
+        const keyErrs = validateRawParams(params);
+        if (keyErrs.length > 0) {
+          const msg = `new_context refused:\n- ${keyErrs.join("\n- ")}\n${CHEAT_SHEET}`;
+          return { content: [{ type: "text", text: msg }], details: { status: "refused", reason: msg } };
+        }
         const branch = ctx.sessionManager.getBranch();
         const win = windowOf(branch);
         if (scheduled && scheduled.window === win) {
           const msg = `new_context refused: a rollover for window #${win + 1} is already scheduled; finish this turn to commit it.`;
+          return { content: [{ type: "text", text: msg }], details: { status: "refused", reason: msg } };
+        }
+        // Reject bare/empty calls (e.g. legacy v2 outline-preview habit) so auto-kept human user messages never trigger an accidental blank rollover.
+        const hasExplicitPayload =
+          Boolean(params.keepSections?.length) ||
+          Boolean(params.sections && Object.keys(params.sections).length > 0) ||
+          Boolean(params.keep?.length) ||
+          Boolean(params.rewrites?.length) ||
+          Boolean(params.replaceUserItems?.length) ||
+          Boolean(params.dropUserItems?.length);
+        if (!hasExplicitPayload) {
+          const roster = buildUserRoster(contextSlice(branch), branch, cfg.maxKeepItemTokens, cfg.maxHandoffTokens, true);
+          const rosterText = roster.lines.length > 0 ? `\nCurrent auto-carried user items (${roster.count}, ~${roster.totalTokens}t):\n${roster.lines.join("\n")}` : "";
+          const msg = `new_context refused: empty call (v3 is single-step — pass sections/rewrites directly; nothing was scheduled).${rosterText}\n${CHEAT_SHEET}`;
           return { content: [{ type: "text", text: msg }], details: { status: "refused", reason: msg } };
         }
         const u = ctx.getContextUsage();
@@ -318,17 +424,24 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
           sections: params.sections,
           keep: params.keep,
           rewrites: params.rewrites,
+          replaceUserItems: params.replaceUserItems,
+          dropUserItems: params.dropUserItems,
         });
         if (!built.ok) {
-          const msg = `new_context refused:\n- ${built.errors.join("\n- ")}`;
+          const msg = `new_context refused (nothing was scheduled; resubmit full call):\n- ${built.errors.join("\n- ")}`;
           return { content: [{ type: "text", text: msg }], details: { status: "refused", reason: msg } };
         }
-        const sourceIds = new Set<string>();
-        for (const it of built.items) for (const s of it.sources) sourceIds.add(s);
-        scheduled = { window: win, reason, leafId: ctx.sessionManager.getLeafId(), branchLen: branch.length, sections: built.sections, items: built.items, sourceIds, summary: built.summary };
+        const sourceIds = new Set<string>(built.omittedUserCarryIds);
+        for (const it of built.items) {
+          sourceIds.add(it.id);
+          for (const s of it.sources) sourceIds.add(s);
+        }
+        scheduled = { window: win, reason, leafId: ctx.sessionManager.getLeafId(), branchLen: branch.length, sections: built.sections, items: built.items, omittedUserCarryIds: built.omittedUserCarryIds, sourceIds, summary: built.summary };
         setBusy();
+        const userCarryCount = built.items.filter((it) => it.userCarry).length;
+        const omittedNote = built.omittedUserCarryIds.length > 0 ? `, omittedUserCarry=${built.omittedUserCarryIds.length}` : "";
         return {
-          content: [{ type: "text", text: `Rollover scheduled for window #${win + 1} (${built.sections.length} sections, ${built.items.length} evidence items, ~${estimateTokens(built.summary)} tokens).` }],
+          content: [{ type: "text", text: `Rollover scheduled for window #${win + 1} (${built.sections.length} sections, ${built.items.length} evidence items [userCarry=${userCarryCount}${omittedNote}], ~${estimateTokens(built.summary)} tokens).` }],
           details: { status: "scheduled", window: win + 1 },
         };
       },
@@ -369,7 +482,6 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
         if (opts.forceSystemPrompt !== undefined) {
           return opts.forceSystemPrompt.includes(GUIDANCE_TAGGED) ? undefined : { systemPrompt: `${opts.forceSystemPrompt}\n\n${GUIDANCE_TAGGED}` };
         }
-        // SDK wraps each section key in <key>...</key>, so pass untagged body to avoid nested <pi_curate> tags (B1).
         opts.sections = { ...opts.sections, pi_curate: GUIDANCE_BODY };
         return undefined;
       }
@@ -395,7 +507,6 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
 
       const branch = ctx.sessionManager.getBranch();
       const win = windowOf(branch);
-      // Never start maintenance or emit reminders when a valid rollover for this window is already scheduled.
       if (scheduled && scheduled.window === win) return undefined;
 
       const u = ctx.getContextUsage();
@@ -409,7 +520,16 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
           maintAttempt++;
           setBusy();
           return {
-            entries: [...event.entries, { type: "custom_message", customType: CT.maint, content: `[pi-curate maintenance #${maintAttempt}/2] Forced rollover limit reached. Call new_context({ keepSections?, sections?, keep?, rewrites? }) as your ONLY action now.`, display: true, details: { piKind: "protocol", window: win, attempt: maintAttempt } }],
+            entries: [
+              ...event.entries,
+              {
+                type: "custom_message",
+                customType: CT.maint,
+                content: `[pi-curate maintenance #${maintAttempt}/2] Forced rollover limit reached. Call new_context(...) as your ONLY action now.\n${preflightBlock(branch)}`,
+                display: true,
+                details: { piKind: "protocol", window: win, attempt: maintAttempt },
+              },
+            ],
             continue: true,
           };
         }
@@ -421,24 +541,56 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
         const context = contextSlice(branch, event.entries as readonly { type?: string; targetId?: string; replacement?: ContextEditEntry["replacement"] }[]);
         const start = context[0]?.type === "compaction" ? 1 : 0;
         const last = context[0]?.type === "compaction" && isCurateDetails(context[0].details) ? context[0].details : null;
-        const survivingItems = (last?.items ?? []).filter((it) => !it.sources.some((sid) => edits.get(sid) === null));
+        const legacyCarry = last !== null && last.carryVersion === undefined;
+        // Under mechanical fallback, carry only surviving inherited userCarry items (plus legacy [user] verbatim items) and dropped human user turns.
+        const fallbackItems: CuratedItem[] = (last?.items ?? [])
+          .map((it) => normalizeInheritedItem(it, legacyCarry))
+          .filter((it) => it.userCarry && !it.sources.some((sid) => edits.get(sid) === null));
         const effKeepRecent = pw > 0 ? Math.min(keepRecentTokens, Math.floor(pw * 0.25)) : keepRecentTokens;
         const cut = start < context.length ? findCutPoint(context, start, context.length, effKeepRecent) : null;
         let cutIdx = cut ? cut.firstKeptEntryIndex : -1;
         if (cutIdx <= start || cutIdx >= context.length) { setBusy(); return undefined; }
         cutIdx = rewindCutForAllToolResults(context, start, cutIdx);
         if (cutIdx <= start) { setBusy(); return undefined; }
+        const fallbackSeen = new Set(fallbackItems.map((it) => it.id));
+        const fbCap = cfg.maxKeepItemTokens > 0 ? cfg.maxKeepItemTokens : 6_000;
+        for (let i = start; i < cutIdx; i++) {
+          const e = context[i]!;
+          if (!isHumanUserEntry(e) || fallbackSeen.has(e.id)) continue;
+          fallbackSeen.add(e.id);
+          const folded = foldSkillBlocks(entryText(e));
+          const imgs = entryImages(e).length;
+          fallbackItems.push({
+            id: e.id,
+            kind: "verbatim",
+            label: `[user] ${firstLine(folded, 80)}`,
+            body: truncateTokens(folded, fbCap, "\n… (truncated under mechanical fallback; use history({ id }) for full text)"),
+            sources: [e.id],
+            window: win + 1,
+            ...(imgs > 0 ? { imageCount: imgs } : {}),
+            userCarry: true,
+          });
+        }
         const cutId = context[cutIdx]!.id;
         scheduled = null;
         pendingCommit = true;
         setBusy();
-        return { entries: mergeBoundary(event.entries, makeBoundary(win, "fallback", false, last?.sections ?? [], survivingItems, cutId, wasTidy)), continue: true };
+        return { entries: mergeBoundary(event.entries, makeBoundary(win, "fallback", false, last?.sections ?? [], fallbackItems, cutId, wasTidy)), continue: true };
       }
 
       if (t.reminder > 0 && u.tokens >= t.reminder && remindedWin !== win && !idleActive) {
         remindedWin = win;
         return {
-          entries: [...event.entries, { type: "custom_message", customType: CT.reminder, content: "[pi-curate] Soft rollover reminder (not forced): finish the current topic, then call new_context({ keepSections?, sections?, keep?, rewrites? }) in one step. Use history({ list: true }) only if needed.", display: true, details: { piKind: "protocol", window: win } }],
+          entries: [
+            ...event.entries,
+            {
+              type: "custom_message",
+              customType: CT.reminder,
+              content: `[pi-curate] Soft rollover reminder (not forced): finish the current topic, then call new_context(...) in one step.\n${preflightBlock(branch)}`,
+              display: true,
+              details: { piKind: "protocol", window: win },
+            },
+          ],
         };
       }
       return undefined;
@@ -457,8 +609,17 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
         idleEligible = false;
         idleActive = true;
         const reqId = ++idleReqId;
+        const branch = ctx.sessionManager.getBranch();
         setBusy();
-        pi.sendMessage({ customType: CT.idle, content: "[pi-curate] Idle context tidy: no user is waiting. Call new_context({ keepSections?, sections?, keep?, rewrites? }) in one step, or reply briefly to decline. Do not resume prior work.", display: true, details: { piKind: "protocol", window: windowOf(ctx.sessionManager.getBranch()), reqId } }, { triggerTurn: true });
+        pi.sendMessage(
+          {
+            customType: CT.idle,
+            content: `[pi-curate] Idle context tidy: no user is waiting. Call new_context(...) in one step, or reply briefly to decline. Do not resume prior work.\n${preflightBlock(branch)}`,
+            display: true,
+            details: { piKind: "protocol", window: windowOf(branch), reqId },
+          },
+          { triggerTurn: true },
+        );
       }, cfg.idleTidyAfterMinutes * 60_000);
     });
 

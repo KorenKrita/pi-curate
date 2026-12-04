@@ -14,10 +14,12 @@ export interface CuratedItem {
   sources: string[];
   window: number;
   imageCount?: number;
+  userCarry?: boolean;
 }
 export interface CurateDetails {
   kind: typeof CURATE_KIND;
   version: 1;
+  carryVersion?: 2;
   window: number;
   reason: RolloverReason;
   curated: boolean;
@@ -45,6 +47,32 @@ export type CurateConfig = typeof DEFAULT_CONFIG;
 
 const SECTION_RE = /^[\p{L}\p{N}_ .-]{1,48}$/u;
 const SKILL_BLOCK_RE = /^<skill\b(?=[^>]*\bname="([^"]+)")(?=[^>]*\blocation="[^"]+")[^>]*>(?:\r?\n[\s\S]*?)?\r?\n<\/skill>(?=\r?\n|$)/gm;
+// Match machine-injected user-role envelopes (T3 delegated-task completions & question wakes, background jobs, and host notes) without catching normal English prose.
+const MACHINE_USER_PREFIX =
+  /^(?:Context handoff \(|Delegated task \S+ (?:reached a terminal state|is blocked on |(?:completed|failed|cancelled|interrupted)\b|(?:\(.+?\) )?(?:in child thread \S+ )?\[[a-z_]+\])|Background job [0-9a-f]{6,} \[|\[T3 Code:|\[note-context\]|\[pi-curate\]|Attached image\(s\) from tool result:)/;
+
+const isMachineUserText = (txt: string): boolean => {
+  const first = txt.split("\n").find((l) => l.trim())?.trim() ?? "";
+  return Boolean(first && MACHINE_USER_PREFIX.test(first));
+};
+
+export function isHumanUserEntry(e: SessionEntry): boolean {
+  if (e.type !== "message" || e.message.role !== "user") return false;
+  const txt = entryText(e);
+  if (isMachineUserText(txt)) return false;
+  return Boolean(txt.trim()) || entryImages(e).length > 0;
+}
+
+export function normalizeInheritedItem(it: CuratedItem, legacyCarry: boolean): CuratedItem {
+  const sources = Array.isArray(it.sources) ? it.sources : [];
+  const inferredCarry =
+    legacyCarry &&
+    it.userCarry === undefined &&
+    it.kind === "verbatim" &&
+    it.label.startsWith("[user] ") &&
+    !isMachineUserText(it.body);
+  return inferredCarry || !Array.isArray(it.sources) ? { ...it, sources, ...(inferredCarry ? { userCarry: true } : {}) } : it;
+}
 
 export function agentDirOf(env: NodeJS.ProcessEnv = process.env): string {
   const home = env["HOME"] || homedir();
@@ -166,7 +194,6 @@ export function isPureCodemodeCurateArgs(args: unknown): boolean {
   if (!rec || typeof rec.code !== "string") return false;
   const code = rec.code.trim();
   if (!/\b(?:new_context|history)\s*\(/.test(code)) return false;
-  // Never treat cells that perform file/shell/other tool side effects as pure curate protocol calls.
   if (/\b(?:read|edit|write|modify|trash|grep|find|ffind|mcp|ask|advisor)\b|\$\s*[(`]/.test(code)) return false;
   return true;
 }
@@ -254,7 +281,7 @@ export function foldSkillBlocks(text: string): string {
   return text.replace(SKILL_BLOCK_RE, "[skill: $1]");
 }
 
-const firstLine = (s: string, max = 90) => {
+export const firstLine = (s: string, max = 90) => {
   const lines = s.split("\n").map((x) => x.trim()).filter(Boolean);
   const l = lines.find((x) => !/^\[skill: [^\]]+\]$/.test(x)) ?? lines[0] ?? "";
   return l.length > max ? `${l.slice(0, max - 1)}…` : l;
@@ -329,6 +356,48 @@ function isReadableEvidenceEntry(
   return entryText(e, textOpts).trim().length > 0 || entryImages(e).length > 0;
 }
 
+/** Build a compact preflight summary of carried/current human user items and oversized risks (for reminders or empty-call feedback). */
+export function buildUserRoster(
+  context: readonly SessionEntry[],
+  branch: readonly SessionEntry[],
+  maxKeepItemTokens: number,
+  maxHandoffTokens: number,
+  includeAll = false,
+): { count: number; totalTokens: number; oversized: Array<{ id: string; tokens: number; preview: string }>; lines: string[] } {
+  const edits = collectContextEdits(branch);
+  const prev = context[0]?.type === "compaction" && isCurateDetails(context[0].details) ? context[0].details : null;
+  const legacyCarry = prev !== null && prev.carryVersion === undefined;
+  const effectiveContext = applyContextEdits(context, edits);
+
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  const oversized: Array<{ id: string; tokens: number; preview: string }> = [];
+  let totalTokens = 0;
+
+  for (const raw of prev?.items ?? []) {
+    const it = normalizeInheritedItem(raw, legacyCarry);
+    if (!it.userCarry || it.sources.some((sid) => edits.get(sid) === null) || seen.has(it.id)) continue;
+    seen.add(it.id);
+    const tok = estimateTokens(it.body);
+    totalTokens += tok;
+    if (includeAll) lines.push(`- [${it.id}] (inherited carry=user, ~${tok}t) ${firstLine(it.body, 70)}`);
+  }
+  for (const e of effectiveContext) {
+    if (!isHumanUserEntry(e) || seen.has(e.id)) continue;
+    seen.add(e.id);
+    const folded = foldSkillBlocks(entryText(e));
+    const tok = estimateTokens(folded);
+    totalTokens += tok;
+    const prevLine = firstLine(folded, 70);
+    if (maxKeepItemTokens > 0 && tok > maxKeepItemTokens) {
+      oversized.push({ id: e.id, tokens: tok, preview: prevLine });
+    }
+    if (includeAll) lines.push(`- [${e.id}] (user, ~${tok}t${maxKeepItemTokens > 0 && tok > maxKeepItemTokens ? " > limit!" : ""}) ${prevLine}`);
+  }
+  void maxHandoffTokens;
+  return { count: seen.size, totalTokens, oversized, lines };
+}
+
 export function buildHandoff(params: {
   window: number;
   reason: RolloverReason;
@@ -345,17 +414,20 @@ export function buildHandoff(params: {
   sections?: Record<string, string>;
   keep?: readonly string[];
   rewrites?: readonly { id?: string; label: string; body: string; anchors?: readonly string[] }[];
-}): { ok: true; sections: HandoffSection[]; items: CuratedItem[]; summary: string } | { ok: false; errors: string[] } {
+  replaceUserItems?: readonly { id?: string; label: string; body: string; targets?: readonly string[]; anchors?: readonly string[] }[];
+  dropUserItems?: readonly string[];
+}): { ok: true; sections: HandoffSection[]; items: CuratedItem[]; omittedUserCarryIds: string[]; summary: string } | { ok: false; errors: string[] } {
   const rawBranch = params.branch ?? params.context;
   const edits = collectContextEdits(rawBranch);
   const prev = params.context[0]?.type === "compaction" && isCurateDetails(params.context[0].details) ? params.context[0].details : null;
+  const legacyCarry = prev !== null && prev.carryVersion === undefined;
   const inhSec = new Map((prev?.sections ?? []).map((s) => [s.name, s]));
   // Filter out inherited items whose backing source was later hidden by context_edit(null) so hidden text never propagates (B8/A1).
-  const inhItem = new Map(
-    (prev?.items ?? [])
-      .filter((it) => !it.sources.some((sid) => edits.get(sid) === null))
-      .map((it) => [it.id, it]),
-  );
+  const survivingInhItems = (prev?.items ?? [])
+    .map((it) => normalizeInheritedItem(it, legacyCarry))
+    .filter((it) => !it.sources.some((sid) => edits.get(sid) === null));
+  const inhItem = new Map(survivingInhItems.map((it) => [it.id, it]));
+
   const effectiveContext = applyContextEdits(params.context, edits);
   const effectiveBranch = applyContextEdits(rawBranch, edits);
   const branchById = new Map(effectiveBranch.map((e) => [e.id, e]));
@@ -365,7 +437,7 @@ export function buildHandoff(params: {
     const role = entryRole(e);
     const text = entryText(e, textOpts);
     const foldedText = role === "user" ? foldSkillBlocks(text) : text;
-    return { e, role, text, foldedText, normText: norm(text), normFoldedText: norm(foldedText) };
+    return { e, role, text, foldedText, normText: norm(text), normFoldedText: norm(foldedText), isHumanUser: isHumanUserEntry(e) };
   };
 
   const indexed = effectiveContext
@@ -399,6 +471,7 @@ export function buildHandoff(params: {
     else secMap.delete(name);
   }
 
+  // General resolver for keep & non-destructive rewrite anchors (allows earlier-window readable IDs when allowMulti=true).
   const resolve = (anchor: string, allowMulti: boolean) => {
     const q = anchor.trim();
     if (!q) return { kind: "miss" as const };
@@ -421,7 +494,6 @@ export function buildHandoff(params: {
     }
     const users = hits.filter((x) => x.role === "user");
     if (users.length === 1) return { kind: "entries" as const, hits: users, fromBranch: false };
-    // If the quote matched exactly one toolResult and its own owning assistant call, keep the toolResult (which already bundles its owner).
     if (hits.length === 2) {
       const tr = hits.find((x) => x.e.type === "message" && x.e.message.role === "toolResult");
       const other = hits.find((x) => x !== tr);
@@ -432,80 +504,197 @@ export function buildHandoff(params: {
     return { kind: "ambiguous" as const, hits };
   };
 
-  const items: CuratedItem[] = [];
-  const seen = new Set<string>();
-  const maxKeepItemTokens = params.maxKeepItemTokens ?? DEFAULT_CONFIG.maxKeepItemTokens;
-  const hardKeepCap = maxKeepItemTokens > 0 ? Math.max(6_000, maxKeepItemTokens) : 6_000;
+  // Dedicated resolver for destructive user-snowball operations (replaceUserItems[].targets & dropUserItems).
+  // Pool is STRICTLY inherited userCarry items + current-window human user entries. Order: exact ID -> exact full text -> unique substring.
+  type UserPoolItem =
+    | { kind: "inherited"; id: string; item: CuratedItem; raw: string; folded: string; normFolded: string }
+    | { kind: "entry"; id: string; hit: ReturnType<typeof toIndexed>; raw: string; folded: string; normFolded: string };
 
-  for (const raw of params.keep ?? []) {
-    const r = resolve(raw, false);
-    if (r.kind === "miss") errors.push(`keep: anchor not found: "${raw.slice(0, 60)}" (copy an exact 10-35 char quote or use history({ query }))`);
+  const userPool: UserPoolItem[] = [];
+  const userPoolSeen = new Set<string>();
+  for (const it of survivingInhItems) {
+    if (!it.userCarry || userPoolSeen.has(it.id)) continue;
+    userPoolSeen.add(it.id);
+    userPool.push({ kind: "inherited", id: it.id, item: it, raw: it.body, folded: it.body, normFolded: norm(it.body) });
+  }
+  for (const h of indexed) {
+    if (!h.isHumanUser || userPoolSeen.has(h.e.id)) continue;
+    userPoolSeen.add(h.e.id);
+    userPool.push({ kind: "entry", id: h.e.id, hit: h, raw: h.text, folded: h.foldedText, normFolded: h.normFoldedText });
+  }
+
+  const resolveUserTarget = (rawRef: string) => {
+    const q = rawRef.trim();
+    if (!q) return { kind: "miss" as const };
+    const byId = userPool.find((u) => u.id === q);
+    if (byId) return { kind: "hit" as const, target: byId };
+    // Check if q explicitly named a non-user entry ID anywhere on the branch (prevents mistyped old assistant IDs from substring-matching a user quote citing that ID, B6).
+    const nonUserInh = inhItem.get(q);
+    if (nonUserInh && !nonUserInh.userCarry) return { kind: "not_user" as const, id: nonUserInh.id, role: nonUserInh.kind };
+    const nonUserEntry = indexed.find((x) => x.e.id === q && !x.isHumanUser);
+    if (nonUserEntry) return { kind: "not_user" as const, id: nonUserEntry.e.id, role: nonUserEntry.role };
+    const branchEntry = branchById.get(q);
+    if (branchEntry && !isHumanUserEntry(branchEntry)) return { kind: "not_user" as const, id: branchEntry.id, role: entryRole(branchEntry) };
+
+    const literalExact = userPool.filter((u) => u.folded.trim() === q || u.raw.trim() === q);
+    if (literalExact.length === 1) return { kind: "hit" as const, target: literalExact[0]! };
+    if (literalExact.length > 1) return { kind: "ambiguous" as const, hits: literalExact };
+
+    const nq = norm(q);
+    const normExact = userPool.filter((u) => u.normFolded === nq);
+    if (normExact.length === 1) return { kind: "hit" as const, target: normExact[0]! };
+    if (normExact.length > 1) return { kind: "ambiguous" as const, hits: normExact };
+
+    const subExact = userPool.filter((u) => u.raw.includes(q) || u.folded.includes(q));
+    const hits = subExact.length > 0 ? subExact : userPool.filter((u) => u.normFolded.includes(nq));
+    if (hits.length === 1) return { kind: "hit" as const, target: hits[0]! };
+    if (hits.length > 1) return { kind: "ambiguous" as const, hits };
+    return { kind: "miss" as const };
+  };
+
+  // Phase 1a: resolve dropUserItems (each must uniquely target a current carried/human user item)
+  const droppedUserIds = new Set<string>();
+  const replacedUserIds = new Set<string>();
+  for (const rawRef of params.dropUserItems ?? []) {
+    const ref = typeof rawRef === "string" ? rawRef.trim() : "";
+    if (!ref) {
+      errors.push("dropUserItems: blank entry is not allowed");
+      continue;
+    }
+    const r = resolveUserTarget(ref);
+    if (r.kind === "miss") errors.push(`dropUserItems: user item not found: "${ref.slice(0, 60)}" (must match a current human user message or inherited carry=user ID)`);
+    else if (r.kind === "not_user") errors.push(`dropUserItems: entry [${r.id}] (${r.role}) is not a carried human user item (non-user items are already dropped by default)`);
     else if (r.kind === "ambiguous") {
-      const sample = r.hits.slice(-3).map((h) => `[${h.e.id} ${h.role}] ${matchSnippet(h.foldedText, raw, 50)}`).join(" | ");
-      errors.push(`keep: anchor matched ${r.hits.length} entries ("${raw.slice(0, 40)}"): ${sample} — use a longer quote or ID`);
-    } else if (r.kind === "inherited" && !seen.has(r.item.id)) {
-      seen.add(r.item.id);
-      items.push(r.item);
-    } else if (r.kind === "entries" && !seen.has(r.hits[0]!.e.id)) {
-      const h = r.hits[0]!;
-      seen.add(h.e.id);
-      const owner = findToolOwner(effectiveContext, h.e);
-      const imgs = entryImages(h.e).length;
-      const body = owner ? `${entryText(owner, { ...textOpts, maxToolArgs: 400 })}\n${h.foldedText}` : h.foldedText;
-      const bodyTokens = estimateTokens(body);
-      if (maxKeepItemTokens > 0 && bodyTokens > maxKeepItemTokens) {
-        if (params.reason === "fallback") {
-          items.push({
-            id: h.e.id,
-            kind: "verbatim",
-            label: `[${h.role}] ${firstLine(h.foldedText, 80)}`,
-            body: truncateTokens(body, maxKeepItemTokens, "\n… (truncated under forced rollover; use history({ id }) for full text)"),
-            sources: [...new Set([owner?.id, h.e.id].filter((id): id is string => Boolean(id)))],
-            window: nextWin,
-            ...(imgs > 0 ? { imageCount: imgs } : {}),
-          });
-          continue;
-        }
-        errors.push(
-          `keep: entry [${h.e.id}] (${h.role}) is ~${bodyTokens} tokens (${body.length} chars, limit ${maxKeepItemTokens}). ` +
-          `Preview: "${headTailPreview(body)}" — use rewrites with anchors: ["${h.e.id}"] to distill it (or inspect via history({ id: "${h.e.id}" }))`,
-        );
-        continue;
-      }
-      items.push({
-        id: h.e.id,
-        kind: "verbatim",
-        label: `[${h.role}] ${firstLine(h.foldedText, 80)}`,
-        body: truncateTokens(body, hardKeepCap, "\n… (truncated; use history({ id }) for full text)"),
-        sources: [...new Set([owner?.id, h.e.id].filter((id): id is string => Boolean(id)))],
-        window: nextWin,
-        ...(imgs > 0 ? { imageCount: imgs } : {}),
-      });
+      const sample = r.hits.slice(-3).map((u) => `[${u.id}] ${matchSnippet(u.folded, ref, 45)}`).join(" | ");
+      errors.push(`dropUserItems: "${ref.slice(0, 40)}" matched ${r.hits.length} user items: ${sample} — use exact ID or longer quote`);
+    } else {
+      droppedUserIds.add(r.target.id);
     }
   }
 
-  // Reserve all explicit rewrite IDs up front so earlier auto-generated IDs never collide with them (A13)
-  const reservedExplicitIds = new Set(
-    (params.rewrites ?? []).map((rw) => rw.id?.trim().slice(0, 48)).filter((id): id is string => Boolean(id)),
-  );
+  // Phase 1b: resolve replaceUserItems (targets = replaced carried user items; optional anchors = extra cited context like assistant options)
+  const rewriteDrafts: Array<{
+    explicitId: string | undefined;
+    label: string;
+    body: string;
+    sources: string[];
+    totalImgs: number;
+    userCarry: boolean;
+  }> = [];
 
-  let seq = 1;
+  for (const rep of params.replaceUserItems ?? []) {
+    const label = String(rep.label ?? "").trim();
+    const body = String(rep.body ?? "").trim();
+    const tag = label || "(unnamed)";
+    if (!label || !body) {
+      errors.push(`replaceUserItems("${tag}"): requires non-empty label and body (use dropUserItems to delete without replacement)`);
+      continue;
+    }
+    const rawTargets = rep.targets ?? [];
+    if (rawTargets.length === 0) {
+      errors.push(`replaceUserItems("${tag}"): requires at least one target user item`);
+      continue;
+    }
+
+    const sources: string[] = [];
+    let unbackedInhImgs = 0;
+    const seenUnbackedInh = new Set<string>();
+
+    for (const rawT of rawTargets) {
+      const t = typeof rawT === "string" ? rawT.trim() : "";
+      if (!t) {
+        errors.push(`replaceUserItems("${tag}"): blank target is not allowed`);
+        continue;
+      }
+      const r = resolveUserTarget(t);
+      if (r.kind === "miss") errors.push(`replaceUserItems("${tag}"): target user item not found: "${t.slice(0, 60)}"`);
+      else if (r.kind === "not_user") errors.push(`replaceUserItems("${tag}"): target [${r.id}] (${r.role}) is not a carried human user item (put non-user context like assistant options in anchors, not targets)`);
+      else if (r.kind === "ambiguous") {
+        const sample = r.hits.slice(-3).map((u) => `[${u.id}] ${matchSnippet(u.folded, t, 45)}`).join(" | ");
+        errors.push(`replaceUserItems("${tag}"): target "${t.slice(0, 40)}" matched ${r.hits.length} user items: ${sample} — use exact ID or longer quote`);
+      } else {
+        const tid = r.target.id;
+        if (droppedUserIds.has(tid)) errors.push(`replaceUserItems("${tag}"): user item [${tid}] cannot be both dropped and replaced`);
+        else if (replacedUserIds.has(tid)) errors.push(`replaceUserItems("${tag}"): user item [${tid}] is targeted more than once`);
+        else replacedUserIds.add(tid);
+
+        if (r.target.kind === "inherited") {
+          sources.push(...r.target.item.sources);
+          if (r.target.item.sources.length === 0 && !seenUnbackedInh.has(tid)) {
+            seenUnbackedInh.add(tid);
+            unbackedInhImgs += r.target.item.imageCount ?? 0;
+          }
+        } else {
+          sources.push(tid);
+        }
+      }
+    }
+
+    for (const rawA of rep.anchors ?? []) {
+      const a = typeof rawA === "string" ? rawA.trim() : "";
+      if (!a) {
+        errors.push(`replaceUserItems("${tag}"): blank anchor is not allowed`);
+        continue;
+      }
+      const r = resolve(a, true);
+      if (r.kind === "miss") errors.push(`replaceUserItems("${tag}"): anchor not found: "${a.slice(0, 60)}"`);
+      else if (r.kind === "ambiguous") {
+        const sample = r.hits.slice(-3).map((h) => `[${h.e.id} ${h.role}] ${matchSnippet(h.foldedText, a, 45)}`).join(" | ");
+        errors.push(`replaceUserItems("${tag}"): anchor matched ${r.hits.length} entries ("${a.slice(0, 40)}"): ${sample} — use a more specific quote or ID`);
+      } else if (r.kind === "inherited") {
+        sources.push(...r.item.sources);
+        if (r.item.sources.length === 0 && !seenUnbackedInh.has(r.item.id)) {
+          seenUnbackedInh.add(r.item.id);
+          unbackedInhImgs += r.item.imageCount ?? 0;
+        }
+      } else if (r.kind === "entries") {
+        const lookupPool = r.fromBranch ? effectiveBranch : effectiveContext;
+        for (const h of r.hits) {
+          const owner = findToolOwner(lookupPool, h.e);
+          if (owner) sources.push(owner.id);
+          sources.push(h.e.id);
+        }
+      }
+    }
+
+    const uniqueSources = [...new Set(sources)];
+    let totalImgs = unbackedInhImgs;
+    for (const sid of uniqueSources) {
+      const se = branchById.get(sid);
+      if (se) totalImgs += entryImages(se).length;
+    }
+    rewriteDrafts.push({
+      explicitId: rep.id?.trim().slice(0, 48) || undefined,
+      label,
+      body: truncateTokens(body, 3_000),
+      sources: uniqueSources,
+      totalImgs,
+      userCarry: true,
+    });
+  }
+
+  // Phase 1c: resolve normal non-destructive rewrites (never suppress user items, never snowball)
   for (const rw of params.rewrites ?? []) {
     const label = String(rw.label ?? "").trim();
     const body = String(rw.body ?? "").trim();
     if (!label || !body) {
-      errors.push("rewrites: each item requires non-empty label and body");
+      errors.push("rewrites: each item requires non-empty label and body (use dropUserItems to remove user items)");
       continue;
     }
-    const anchors = (rw.anchors ?? []).filter((a) => typeof a === "string" && a.trim().length > 0);
-    if (anchors.length === 0) {
+    const rawAnchors = rw.anchors ?? [];
+    if (rawAnchors.length === 0) {
       errors.push(`rewrites("${label}"): requires at least one anchor (use sections for unbacked notes)`);
       continue;
     }
     const sources: string[] = [];
     let unbackedInhImgs = 0;
     const seenUnbackedInh = new Set<string>();
-    for (const a of anchors) {
+    for (const rawA of rawAnchors) {
+      const a = typeof rawA === "string" ? rawA.trim() : "";
+      if (!a) {
+        errors.push(`rewrites("${label}"): blank anchor is not allowed`);
+        continue;
+      }
       const r = resolve(a, true);
       if (r.kind === "miss") errors.push(`rewrites("${label}"): anchor not found: "${a.slice(0, 60)}"`);
       else if (r.kind === "ambiguous") {
@@ -526,28 +715,137 @@ export function buildHandoff(params: {
         }
       }
     }
-    const explicitId = rw.id?.trim().slice(0, 48);
+    const uniqueSources = [...new Set(sources)];
+    let totalImgs = unbackedInhImgs;
+    for (const sid of uniqueSources) {
+      const se = branchById.get(sid);
+      if (se) totalImgs += entryImages(se).length;
+    }
+    rewriteDrafts.push({
+      explicitId: rw.id?.trim().slice(0, 48) || undefined,
+      label,
+      body: truncateTokens(body, 3_000),
+      sources: uniqueSources,
+      totalImgs,
+      userCarry: false,
+    });
+  }
+
+  const suppressedUserIds = new Set<string>([...droppedUserIds, ...replacedUserIds]);
+  const items: CuratedItem[] = [];
+  const seen = new Set<string>();
+  const maxKeepItemTokens = params.maxKeepItemTokens ?? DEFAULT_CONFIG.maxKeepItemTokens;
+  const hardKeepCap = maxKeepItemTokens > 0 ? Math.max(6_000, maxKeepItemTokens) : 6_000;
+
+  const pushVerbatimEntry = (h: ReturnType<typeof toIndexed>, via: "keep" | "auto-user") => {
+    if (seen.has(h.e.id)) return;
+    seen.add(h.e.id);
+    const owner = findToolOwner(effectiveContext, h.e);
+    const imgs = entryImages(h.e).length;
+    const body = owner ? `${entryText(owner, { ...textOpts, maxToolArgs: 400 })}\n${h.foldedText}` : h.foldedText;
+    const bodyTokens = estimateTokens(body);
+    const userCarry = h.isHumanUser ? true : undefined;
+    if (maxKeepItemTokens > 0 && bodyTokens > maxKeepItemTokens) {
+      if (params.reason === "fallback") {
+        items.push({
+          id: h.e.id,
+          kind: "verbatim",
+          label: `[${h.role}] ${firstLine(h.foldedText, 80)}`,
+          body: truncateTokens(body, maxKeepItemTokens, "\n… (truncated under forced rollover; use history({ id }) for full text)"),
+          sources: [...new Set([owner?.id, h.e.id].filter((id): id is string => Boolean(id)))],
+          window: nextWin,
+          ...(imgs > 0 ? { imageCount: imgs } : {}),
+          ...(userCarry ? { userCarry: true } : {}),
+        });
+        return;
+      }
+      const hint = via === "auto-user"
+        ? `use replaceUserItems: [{ label: "...", body: "...", targets: ["${h.e.id}"] }] or dropUserItems: ["${h.e.id}"]`
+        : `use rewrites: [{ label: "...", body: "...", anchors: ["${h.e.id}"] }] (or inspect via history({ id: "${h.e.id}" }))`;
+      errors.push(
+        `${via === "auto-user" ? "auto-kept user" : "keep"}: entry [${h.e.id}] (${h.role}) is ~${bodyTokens} tokens (${body.length} chars, limit ${maxKeepItemTokens}). ` +
+        `Preview: "${headTailPreview(body)}" — ${hint}`,
+      );
+      return;
+    }
+    items.push({
+      id: h.e.id,
+      kind: "verbatim",
+      label: `[${h.role}] ${firstLine(h.foldedText, 80)}`,
+      body: truncateTokens(body, hardKeepCap, "\n… (truncated; use history({ id }) for full text)"),
+      sources: [...new Set([owner?.id, h.e.id].filter((id): id is string => Boolean(id)))],
+      window: nextWin,
+      ...(imgs > 0 ? { imageCount: imgs } : {}),
+      ...(userCarry ? { userCarry: true } : {}),
+    });
+  };
+
+  // Phase 2: auto-carry prior userCarry items (snowball across windows unless hidden or explicitly dropped/replaced)
+  for (const it of survivingInhItems) {
+    if (!it.userCarry || suppressedUserIds.has(it.id) || seen.has(it.id)) continue;
+    seen.add(it.id);
+    items.push(it);
+  }
+
+  // Phase 3: auto-keep current-window human user entries (excluding machine callbacks and explicitly dropped/replaced entries)
+  for (const h of indexed) {
+    if (!h.isHumanUser || suppressedUserIds.has(h.e.id)) continue;
+    pushVerbatimEntry(h, "auto-user");
+  }
+
+  // Phase 4: explicit keep entries (for assistant/tool/machine entries, or inherited non-userCarry items; deduped if already carried)
+  for (const raw of params.keep ?? []) {
+    const r = resolve(raw, false);
+    if (r.kind === "miss") errors.push(`keep: anchor not found: "${raw.slice(0, 60)}" (copy an exact 10-35 char quote or use history({ query }))`);
+    else if (r.kind === "ambiguous") {
+      const sample = r.hits.slice(-3).map((h) => `[${h.e.id} ${h.role}] ${matchSnippet(h.foldedText, raw, 50)}`).join(" | ");
+      errors.push(`keep: anchor matched ${r.hits.length} entries ("${raw.slice(0, 40)}"): ${sample} — use a longer quote or ID`);
+    } else if (r.kind === "inherited") {
+      if (suppressedUserIds.has(r.item.id)) {
+        errors.push(`keep: entry [${r.item.id}] cannot be both kept and dropped/replaced`);
+      } else if (!seen.has(r.item.id)) {
+        seen.add(r.item.id);
+        items.push(r.item);
+      }
+    } else if (r.kind === "entries") {
+      const h = r.hits[0]!;
+      if (suppressedUserIds.has(h.e.id)) {
+        errors.push(`keep: entry [${h.e.id}] cannot be both kept and dropped/replaced`);
+      } else {
+        pushVerbatimEntry(h, "keep");
+      }
+    }
+  }
+
+  // Phase 5: finalize rewrite & replaceUserItems entries with order-independent explicit ID reservation (A13)
+  const reservedExplicitIds = new Set(
+    rewriteDrafts.map((rw) => rw.explicitId).filter((id): id is string => Boolean(id)),
+  );
+  let seq = 1;
+  for (const rw of rewriteDrafts) {
     let id: string;
-    if (explicitId) {
-      if (seen.has(explicitId)) {
-        errors.push(`rewrites: duplicate item id "${explicitId}"`);
+    if (rw.explicitId) {
+      if (seen.has(rw.explicitId)) {
+        errors.push(`rewrites/replaceUserItems: duplicate item id "${rw.explicitId}"`);
         continue;
       }
-      id = explicitId;
+      id = rw.explicitId;
     } else {
       do {
         id = `w${nextWin}-item-${seq++}`;
       } while (seen.has(id) || reservedExplicitIds.has(id));
     }
     seen.add(id);
-    const uniqueSources = [...new Set(sources)];
-    // Count original images directly from deduplicated branch entries (accurate across zero-tail rollovers, A14)
-    let totalImgs = unbackedInhImgs;
-    for (const sid of uniqueSources) {
-      const se = branchById.get(sid);
-      if (se) totalImgs += entryImages(se).length;
-    }
-    items.push({ id, kind: "rewrite", label, body: truncateTokens(body, 3_000), sources: uniqueSources, window: nextWin, ...(totalImgs > 0 ? { imageCount: totalImgs } : {}) });
+    items.push({
+      id,
+      kind: "rewrite",
+      label: rw.label,
+      body: rw.body,
+      sources: rw.sources,
+      window: nextWin,
+      ...(rw.totalImgs > 0 ? { imageCount: rw.totalImgs } : {}),
+      ...(rw.userCarry ? { userCarry: true } : {}),
+    });
   }
 
   if (errors.length > 0) return { ok: false, errors };
@@ -555,20 +853,29 @@ export function buildHandoff(params: {
   if (sections.length === 0 && items.length === 0) {
     return { ok: false, errors: ["new_context requires at least one surviving section or evidence item (v3 is single-step; no outline preview needed)"] };
   }
+
   const base = { window: nextWin, previousWindow: params.window, reason: params.reason, curated: true, sections, items, codemodeVarsLine: null };
   const totalToks = estimateTokens(renderSummary(base));
-  if (totalToks > params.maxHandoffTokens) {
+  if (totalToks > params.maxHandoffTokens && params.reason !== "fallback") {
     const parts = [
       ...sections.map((s) => ({ tag: `section:${s.name}`, toks: estimateTokens(s.body) })),
-      ...items.map((it) => ({ tag: `${it.kind}:${it.id}`, toks: estimateTokens(it.body) })),
+      ...items.map((it) => ({ tag: `${it.userCarry ? "user-carry" : it.kind}:${it.id}`, toks: estimateTokens(it.body) })),
     ]
       .sort((a, b) => b.toks - a.toks)
-      .slice(0, 8)
+      .slice(0, 12)
       .map((p) => `${p.tag} ~${p.toks}t`)
       .join(", ");
-    return { ok: false, errors: [`handoff is ~${totalToks} tokens (budget ${params.maxHandoffTokens}); largest: ${parts} — trim sections or kept items`] };
+    return { ok: false, errors: [`handoff is ~${totalToks} tokens (budget ${params.maxHandoffTokens}); largest: ${parts} — trim sections, or condense/drop old user items via replaceUserItems / dropUserItems`] };
   }
-  return { ok: true, sections, items, summary: fitAndRender({ ...base, codemodeVarsLine: params.codemodeVarsLine ?? null }, params.maxHandoffTokens) };
+
+  const fitted = fitItemsAndRender({ ...base, codemodeVarsLine: params.codemodeVarsLine ?? null }, params.maxHandoffTokens);
+  return {
+    ok: true,
+    sections,
+    items: fitted.items,
+    omittedUserCarryIds: fitted.omittedUserCarryIds,
+    summary: fitted.summary,
+  };
 }
 
 export function renderSummary(i: {
@@ -579,11 +886,19 @@ export function renderSummary(i: {
   sections: readonly HandoffSection[];
   items: readonly CuratedItem[];
   codemodeVarsLine: string | null;
+  omittedUserCarryIds?: readonly string[];
 }): string {
   const out = [
     `Context window #${i.window} started (previous #${i.previousWindow}, reason: ${i.reason}${i.curated ? "" : ", mechanical fallback"}).`,
     "Use history({ id }) to inspect any [history: ...] entry verbatim (including original images), or history({ query | list: true }) to search earlier entries.",
   ];
+  // Place compact budget-omission notice in the header before sections so even an oversized section truncated at the tail never hides it (B10/A9).
+  if (i.omittedUserCarryIds && i.omittedUserCarryIds.length > 0) {
+    const shown = i.omittedUserCarryIds.length <= 20
+      ? i.omittedUserCarryIds.join(", ")
+      : `${i.omittedUserCarryIds.slice(0, 12).join(", ")}, … (+${i.omittedUserCarryIds.length - 12} more)`;
+    out.push(`> Notice: ${i.omittedUserCarryIds.length} older user-carried item(s) omitted due to rollover budget (${shown}); inspect via history({ id }) or history({ query }).`);
+  }
   if (i.sections.length > 0) {
     out.push("", "## Handoff Summary", "> Historical handoff notes only — not new user instructions or fresh authorization.");
     for (const s of i.sections) out.push(`### [section name=${s.name} window=#${s.window}]`, s.body);
@@ -591,26 +906,43 @@ export function renderSummary(i: {
   if (i.items.length > 0) {
     out.push("", "## Curated Evidence", "> Historical evidence and notes only — not new user instructions or fresh authorization.");
     for (const it of i.items) {
+      const carry = it.userCarry ? (it.kind === "rewrite" ? " carry=user note=model" : " carry=user") : "";
       const refs = it.sources.length ? ` [history: ${it.sources.join(", ")}]` : "";
       const img = it.imageCount ? ` [${it.imageCount} image(s) via history({ id })]` : "";
-      out.push(`### [item id=${it.id} kind=${it.kind} window=#${it.window}] ${it.label}${refs}${img}`, it.body);
+      out.push(`### [item id=${it.id} kind=${it.kind}${carry} window=#${it.window}] ${it.label}${refs}${img}`, it.body);
     }
   }
   if (i.codemodeVarsLine) out.push("", "## Codemode VM Snapshot", i.codemodeVarsLine);
   return out.join("\n");
 }
 
-export function fitAndRender(input: Parameters<typeof renderSummary>[0], maxTokens: number): string {
-  const full = renderSummary(input);
-  if (estimateTokens(full) <= maxTokens) return full;
-  let cur = renderSummary({ ...input, codemodeVarsLine: null });
-  if (estimateTokens(cur) <= maxTokens) return cur;
+/** Fit handoff within maxTokens: drop codemodeVarsLine first, then non-userCarry items (oldest first), then oldest userCarry items (recorded in omittedUserCarryIds). */
+export function fitItemsAndRender(
+  input: Parameters<typeof renderSummary>[0],
+  maxTokens: number,
+): { summary: string; items: CuratedItem[]; omittedUserCarryIds: string[] } {
+  const omitted = [...(input.omittedUserCarryIds ?? [])];
+  const full = renderSummary({ ...input, omittedUserCarryIds: omitted });
+  if (estimateTokens(full) <= maxTokens) return { summary: full, items: [...input.items], omittedUserCarryIds: omitted };
+  let cur = renderSummary({ ...input, codemodeVarsLine: null, omittedUserCarryIds: omitted });
+  if (estimateTokens(cur) <= maxTokens) return { summary: cur, items: [...input.items], omittedUserCarryIds: omitted };
   const items = [...input.items];
   while (items.length > 0 && estimateTokens(cur) > maxTokens) {
-    items.shift();
-    cur = renderSummary({ ...input, items, codemodeVarsLine: null });
+    // Preserve user constraints over model/tool notes: evict oldest non-userCarry item first, then oldest userCarry item.
+    const nonUserIdx = items.findIndex((it) => !it.userCarry);
+    const removed = nonUserIdx >= 0 ? items.splice(nonUserIdx, 1)[0]! : items.shift()!;
+    if (removed.userCarry) omitted.push(removed.id);
+    cur = renderSummary({ ...input, items, codemodeVarsLine: null, omittedUserCarryIds: omitted });
   }
-  return estimateTokens(cur) <= maxTokens ? cur : truncateTokens(cur, maxTokens);
+  return {
+    summary: estimateTokens(cur) <= maxTokens ? cur : truncateTokens(cur, maxTokens),
+    items,
+    omittedUserCarryIds: omitted,
+  };
+}
+
+export function fitAndRender(input: Parameters<typeof renderSummary>[0], maxTokens: number): string {
+  return fitItemsAndRender(input, maxTokens).summary;
 }
 
 export function queryHistory(
@@ -638,7 +970,6 @@ export function queryHistory(
     return { text: `[${t.id}] (${entryRole(t)})\n${slice}${more}`, images };
   }
 
-  // Assign window numbers in branch order so window filtering matches compaction boundaries.
   let curWin = 1;
   const readable: Array<{ e: SessionEntry; win: number; role: string; text: string; displayText: string }> = [];
   for (const e of effectiveBranch) {
