@@ -29,6 +29,7 @@ export interface ImageBlock { type: "image"; data: string; mimeType: string }
 export const DEFAULT_CONFIG = {
   enabled: true,
   maxHandoffTokens: 32_000,
+  maxKeepItemTokens: 2_000,
   reminderThresholdTokens: 480_000,
   fallbackThresholdTokens: 840_000,
   minReclaimTokens: 120_000,
@@ -211,6 +212,11 @@ const firstLine = (s: string, max = 90) => {
   const l = lines.find((x) => !/^\[skill: [^\]]+\]$/.test(x)) ?? lines[0] ?? "";
   return l.length > max ? `${l.slice(0, max - 1)}…` : l;
 };
+const headTailPreview = (s: string, head = 240, tail = 160): string => {
+  const flat = s.replace(/\s+/g, " ").trim();
+  if (flat.length <= head + tail + 5) return flat;
+  return `${flat.slice(0, head)} … ${flat.slice(-tail)}`;
+};
 
 export function findToolOwner(entries: readonly SessionEntry[], tr: SessionEntry): SessionEntry | undefined {
   if (tr.type !== "message" || tr.message.role !== "toolResult") return undefined;
@@ -256,6 +262,7 @@ export function buildHandoff(params: {
   pureCurateCallIds?: ReadonlySet<string>;
   mixedBusinessCallIds?: ReadonlySet<string>;
   maxHandoffTokens: number;
+  maxKeepItemTokens?: number;
   codemodeVarsLine?: string | null;
   keepSections?: readonly string[];
   sections?: Record<string, string>;
@@ -331,6 +338,8 @@ export function buildHandoff(params: {
 
   const items: CuratedItem[] = [];
   const seen = new Set<string>();
+  const maxKeepItemTokens = params.maxKeepItemTokens ?? DEFAULT_CONFIG.maxKeepItemTokens;
+  const hardKeepCap = maxKeepItemTokens > 0 ? Math.max(6_000, maxKeepItemTokens) : 6_000;
 
   for (const raw of params.keep ?? []) {
     const r = resolve(raw, false);
@@ -348,11 +357,19 @@ export function buildHandoff(params: {
       const imgs = entryImages(h.e).length;
       const displayText = h.role === "user" ? foldSkillBlocks(h.text) : h.text;
       const body = owner ? `${entryText(owner, { ...textOpts, maxToolArgs: 400 })}\n${displayText}` : displayText;
+      const bodyTokens = estimateTokens(body);
+      if (maxKeepItemTokens > 0 && bodyTokens > maxKeepItemTokens) {
+        errors.push(
+          `keep: entry [${h.e.id}] (${h.role}) is ~${bodyTokens} tokens (${body.length} chars, limit ${maxKeepItemTokens}). ` +
+          `Preview: "${headTailPreview(body)}" — use rewrites with anchors: ["${h.e.id}"] to distill it (or inspect via history({ id: "${h.e.id}" }))`,
+        );
+        continue;
+      }
       items.push({
         id: h.e.id,
         kind: "verbatim",
         label: `[${h.role}] ${firstLine(displayText, 80)}`,
-        body: truncateTokens(body, 6_000, "\n… (truncated; use history({ id }) for full text)"),
+        body: truncateTokens(body, hardKeepCap, "\n… (truncated; use history({ id }) for full text)"),
         sources: [...new Set([owner?.id, h.e.id].filter((id): id is string => Boolean(id)))],
         window: nextWin,
         ...(imgs > 0 ? { imageCount: imgs } : {}),

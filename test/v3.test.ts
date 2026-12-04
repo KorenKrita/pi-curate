@@ -19,7 +19,8 @@ import {
   type ExtensionFactory,
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { buildHandoff, DEFAULT_CONFIG, queryHistory, resolveThresholds } from "../src/handoff.ts";
+import { buildHandoff,
+  CURATE_KIND, DEFAULT_CONFIG, queryHistory, resolveThresholds } from "../src/handoff.ts";
 import { createPiCurateExtension, type ScheduleIdle } from "../src/index.ts";
 
 const TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -514,5 +515,85 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
     expect(listed).toContain("[u-exp] (user) `$be-superintelligent` `$move-37` 能把我们代码量砍到只剩十分之一而维持功能不变么");
     const rawRead = queryHistory(entries, { id: "u-exp" }, [], 12_000).text;
     expect(rawRead).toContain("Huge skill instructions");
+  });
+
+  test("rejects oversized keep entries with head/tail preview while allowing folded skill turns, inherited items, and rewrites", () => {
+    const bigLog = `HEAD_MARKER_BEGIN ${"ERROR stack line 1234567890\n".repeat(450)} TAIL_MARKER_END`;
+    const bigSkillUser = `<skill name="demo" location="/tmp/demo/SKILL.md">\n${"skill prose ".repeat(1500)}\n</skill>\n\nShort real question after huge skill`;
+    const prevCompaction: SessionEntry = {
+      type: "compaction",
+      id: "c1",
+      parentId: null,
+      timestamp: "2026-12-04T00:00:00.000Z",
+      summary: "prev",
+      firstKeptEntryId: "u-log",
+      tokensBefore: 100_000,
+      details: {
+        kind: CURATE_KIND,
+        version: 1,
+        window: 2,
+        reason: "user",
+        curated: true,
+        sections: [{ name: "Task", body: "prev", window: 2 }],
+        items: [{ id: "inh-large", kind: "verbatim", label: "[user] legacy", body: "x".repeat(12_000), sources: ["old1"], window: 2 }],
+      },
+    };
+    const entries: SessionEntry[] = [
+      prevCompaction,
+      { type: "message", id: "u-log", parentId: "c1", timestamp: "2026-12-04T00:00:01.000Z", message: { role: "user", content: bigLog, timestamp: 1 } },
+      { type: "message", id: "u-skill", parentId: "u-log", timestamp: "2026-12-04T00:00:02.000Z", message: { role: "user", content: bigSkillUser, timestamp: 2 } },
+    ];
+
+    // 1. Oversized raw keep is rejected with ID, size, head/tail preview, and rewrite hint
+    const rejected = buildHandoff({
+      window: 2,
+      reason: "user",
+      context: entries,
+      branch: entries,
+      excludeTypes: [],
+      maxHandoffTokens: 32_000,
+      sections: { Task: "Check keep guard" },
+      keep: ["HEAD_MARKER_BEGIN"],
+    });
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) {
+      expect(rejected.errors[0]).toContain("[u-log]");
+      expect(rejected.errors[0]).toContain("limit 2000");
+      expect(rejected.errors[0]).toContain("HEAD_MARKER_BEGIN");
+      expect(rejected.errors[0]).toContain("TAIL_MARKER_END");
+      expect(rejected.errors[0]).toContain('anchors: ["u-log"]');
+    }
+
+    // 2. Folded skill user message passes (folded size << 2000), inherited large item passes, and big log works via rewrites
+    const accepted = buildHandoff({
+      window: 2,
+      reason: "user",
+      context: entries,
+      branch: entries,
+      excludeTypes: [],
+      maxHandoffTokens: 32_000,
+      sections: { Task: "Check keep guard" },
+      keep: ["Short real question after huge skill", "inh-large"],
+      rewrites: [{ id: "distilled-log", label: "Crash log summary", body: "Stack overflow in parser.", anchors: ["u-log"] }],
+    });
+    expect(accepted.ok).toBe(true);
+    if (accepted.ok) {
+      expect(accepted.items.map((i) => i.id)).toEqual(["u-skill", "inh-large", "distilled-log"]);
+      expect(accepted.items[2]!.sources).toEqual(["u-log"]);
+    }
+
+    // 3. Setting maxKeepItemTokens: 0 disables the guard (still capped by 6,000 hard truncate)
+    const disabled = buildHandoff({
+      window: 2,
+      reason: "user",
+      context: entries,
+      branch: entries,
+      excludeTypes: [],
+      maxHandoffTokens: 32_000,
+      maxKeepItemTokens: 0,
+      sections: { Task: "Disable guard" },
+      keep: ["HEAD_MARKER_BEGIN"],
+    });
+    expect(disabled.ok).toBe(true);
   });
 });

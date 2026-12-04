@@ -268,6 +268,7 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
           pureCurateCallIds: pureCurateCodemodeIds,
           mixedBusinessCallIds: mixedBusinessCodemodeIds,
           maxHandoffTokens: cfg.maxHandoffTokens,
+          maxKeepItemTokens: cfg.maxKeepItemTokens,
           codemodeVarsLine: queryVars(pi),
           keepSections: params.keepSections,
           sections: params.sections,
