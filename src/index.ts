@@ -1,9 +1,10 @@
-import type { ContextEditEntry, ExtensionAPI, ExtensionContext, SessionBoundaryDraft, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { findCutPoint, type ContextEditEntry, type ExtensionAPI, type ExtensionContext, type SessionBoundaryDraft, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
-  buildHandoff, CURATE_KIND, estimateTokens, findToolOwner, fitAndRender, isCodemodeCurateResult,
-  isCurateDetails, isExcludedCustom, loadConfig, queryHistory, readCompactionSettings, resolveThresholds,
-  type CurateConfig, type CuratedItem, type CurateDetails, type HandoffSection, type RolloverReason,
+  applyContextEdits, buildHandoff, collectContextEdits, CURATE_KIND, estimateTokens, findToolOwner, fitAndRender,
+  isCodemodeCurateResult, isCurateDetails, isExcludedCustom, loadConfig, queryHistory, readCompactionSettings,
+  resolveThresholds, windowOfBranch, type CurateConfig, type CuratedItem, type CurateDetails, type HandoffSection,
+  type RolloverReason,
 } from "./handoff.ts";
 
 const CT = {
@@ -14,18 +15,17 @@ const CT = {
   tidyCont: "pi-curate/tidy-continue",
 } as const;
 
-const GUIDANCE = `<pi_curate>
-## Context rollover and history
-- \`new_context({ keepSections?, sections?, keep?, rewrites?, userRequested? })\`: single-step rollover (no preview/outline). Pass summary sections (\`Task\`, \`State\`, \`Decisions\`, \`Next\`, \`Refs\` or custom), \`keep\` (inherited IDs or exact 10–35 char quotes from this window), and \`rewrites\` (\`{ id?, label, body, anchors? }\`). Normal rollover commits zero tail.
-- \`history({ id } | { query } | { list: true })\`: inspect earlier entries across windows; \`history({ id })\` re-attaches original images.
-- Keep only inherited evidence that still constrains current work or needs later verification; omit or merge superseded summaries. During idle tidy, never resume prior work.
-</pi_curate>`;
+const GUIDANCE_BODY = `## Context rollover and history
+- \`new_context({ keepSections?, sections?, keep?, rewrites?, userRequested? })\`: single-step zero-tail rollover (no preview/outline). Everything not explicitly passed in \`keepSections\`/\`sections\`/\`keep\`/\`rewrites\` (including inherited items/sections) is dropped from the fresh window and remains retrievable only via \`history()\`.
+- Put general overview notes in \`sections\` (no direct history ID). Put distilled artifacts/logs/images that the next window may need to inspect verbatim via \`[history: id]\` in \`rewrites\` (\`{ id?, label, body, anchors }\`, anchors required). Use \`keep\` for short verbatim entries (inherited IDs or exact 10–35 char quotes from this window).
+- \`history({ id, offset? } | { query, window?, order? } | { list: true, window?, order? })\`: inspect earlier entries across windows (newest-first by default); \`history({ id })\` re-attaches original images on page 1. During idle tidy, never resume prior work.`;
+const GUIDANCE_TAGGED = `<pi_curate>\n${GUIDANCE_BODY}\n</pi_curate>`;
 
 const NEW_CTX_PARAMS = Type.Object({
   keepSections: Type.Optional(Type.Array(Type.String())),
   sections: Type.Optional(Type.Record(Type.String(), Type.String())),
   keep: Type.Optional(Type.Array(Type.String())),
-  rewrites: Type.Optional(Type.Array(Type.Object({ id: Type.Optional(Type.String()), label: Type.String(), body: Type.String(), anchors: Type.Optional(Type.Array(Type.String())) }))),
+  rewrites: Type.Optional(Type.Array(Type.Object({ id: Type.Optional(Type.String()), label: Type.String(), body: Type.String(), anchors: Type.Array(Type.String()) }))),
   userRequested: Type.Optional(Type.Boolean()),
 });
 
@@ -35,6 +35,8 @@ const HISTORY_PARAMS = Type.Object({
   list: Type.Optional(Type.Boolean()),
   limit: Type.Optional(Type.Number()),
   offset: Type.Optional(Type.Number()),
+  window: Type.Optional(Type.Number()),
+  order: Type.Optional(Type.Union([Type.Literal("newest"), Type.Literal("oldest")])),
 });
 
 export type ScheduleIdle = (cb: () => void, ms: number) => () => void;
@@ -44,16 +46,35 @@ const defaultSchedule: ScheduleIdle = (cb, ms) => {
   return () => clearTimeout(t);
 };
 
-function windowOf(branch: readonly SessionEntry[]): number {
-  for (let i = branch.length - 1; i >= 0; i--) {
-    const e = branch[i]!;
-    if (e.type === "compaction") return isCurateDetails(e.details) ? e.details.window : 2;
+const windowOf = windowOfBranch;
+
+/** Rewind cutIdx to a fixed point so every visible toolResult (business or protocol) in [cutIdx..end) has its owning assistant inside the kept suffix (B6/A2). */
+function rewindCutForAllToolResults(entries: readonly SessionEntry[], start: number, initialCutIdx: number): number {
+  let cutIdx = initialCutIdx;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let i = cutIdx; i < entries.length; i++) {
+      const e = entries[i]!;
+      if (e.type !== "message" || e.message.role !== "toolResult") continue;
+      const owner = findToolOwner(entries, e);
+      if (owner) {
+        const oi = entries.indexOf(owner);
+        if (oi >= start && oi < cutIdx) {
+          cutIdx = oi;
+          changed = true;
+        }
+      }
+    }
   }
-  return 1;
+  return cutIdx;
 }
 
 /** Reconstruct the SDK-visible current window: compaction + kept tail + post-compaction entries, with context_edits applied (A4). */
-function contextSlice(branch: readonly SessionEntry[]): SessionEntry[] {
+function contextSlice(
+  branch: readonly SessionEntry[],
+  extraDrafts?: readonly { type?: string; targetId?: string; replacement?: ContextEditEntry["replacement"] }[],
+): SessionEntry[] {
   let raw: SessionEntry[] = [...branch];
   for (let i = branch.length - 1; i >= 0; i--) {
     const e = branch[i]!;
@@ -67,19 +88,7 @@ function contextSlice(branch: readonly SessionEntry[]): SessionEntry[] {
       break;
     }
   }
-  const edits = new Map<string, ContextEditEntry["replacement"]>();
-  for (const e of branch) if (e.type === "context_edit") edits.set(e.targetId, e.replacement);
-  if (edits.size === 0) return raw;
-  const out: SessionEntry[] = [];
-  for (const e of raw) {
-    if (!edits.has(e.id)) { out.push(e); continue; }
-    const rep = edits.get(e.id);
-    if (rep === null) continue;
-    if (e.type === "message") out.push({ ...e, message: { ...e.message, content: rep!.content } } as SessionEntry);
-    else if (e.type === "custom_message") out.push({ ...e, content: rep!.content } as SessionEntry);
-    else out.push(e);
-  }
-  return out;
+  return applyContextEdits(raw, collectContextEdits(branch, extraDrafts));
 }
 
 function lastAssistantId(branch: readonly SessionEntry[]): string | null {
@@ -102,7 +111,16 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
     if (!cfg.enabled) return;
     const scheduleIdle = opts?.scheduleIdle ?? defaultSchedule;
 
-    let scheduled: { window: number; reason: RolloverReason; leafId: string | null; sections: HandoffSection[]; items: CuratedItem[]; summary: string } | null = null;
+    let scheduled: {
+      window: number;
+      reason: RolloverReason;
+      leafId: string | null;
+      branchLen: number;
+      sections: HandoffSection[];
+      items: CuratedItem[];
+      sourceIds: Set<string>;
+      summary: string;
+    } | null = null;
     let pendingCommit = false;
     let maintAttempt = 0;
     let maintExhaustedWin: number | null = null;
@@ -110,6 +128,7 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
     let cancelIdleTimer: (() => void) | null = null;
     let idleEligible = false;
     let idleActive = false;
+    let idleReqId = 0;
     let lastBusy = false;
 
     // Live tracking of outer codemode calls that invoked new_context/history so we never guess by regex (A3/A5)
@@ -165,28 +184,38 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
       else pureCurateCodemodeIds.add(event.toolCallId);
     });
 
-    const resolveCutId = (ctx: ExtensionContext, leafId: string | null): string | null => {
-      const ctxEntries = contextSlice(ctx.sessionManager.getBranch());
-      const from = leafId ? ctxEntries.findIndex((e) => e.id === leafId) : -1;
-      for (let i = from + 1; i < ctxEntries.length; i++) {
+    const isVisibleLateBizToolResult = (ctxEntries: readonly SessionEntry[], e: SessionEntry): boolean => {
+      if (e.type !== "message") return false;
+      const m = e.message as { role: string; toolName?: string };
+      return (
+        m.role === "toolResult" &&
+        m.toolName !== "new_context" &&
+        m.toolName !== "history" &&
+        !isCodemodeCurateResult(ctxEntries, e, pureCurateCodemodeIds, mixedBusinessCodemodeIds)
+      );
+    };
+
+    const resolveCutId = (ctx: ExtensionContext, leafId: string | null, eventEntries: readonly SessionBoundaryDraft[]): string | null => {
+      const ctxEntries = contextSlice(ctx.sessionManager.getBranch(), eventEntries as readonly { type?: string; targetId?: string; replacement?: ContextEditEntry["replacement"] }[]);
+      const start = ctxEntries[0]?.type === "compaction" ? 1 : 0;
+      const from = leafId ? ctxEntries.findIndex((e) => e.id === leafId) : start - 1;
+      let firstBizIdx = -1;
+      for (let i = Math.max(start, from + 1); i < ctxEntries.length; i++) {
         const e = ctxEntries[i]!;
         if (e.type === "custom_message") {
-          if (!isExcludedCustom(e, cfg.excludeCustomTypes)) return e.id;
+          if (!isExcludedCustom(e, cfg.excludeCustomTypes)) { firstBizIdx = i; break; }
           continue;
         }
         if (e.type !== "message") continue;
-        const m = e.message as { role: string; toolName?: string };
-        if (m.role === "user") return e.id;
-        if (
-          m.role === "toolResult" &&
-          m.toolName !== "new_context" &&
-          m.toolName !== "history" &&
-          !isCodemodeCurateResult(ctxEntries, e, pureCurateCodemodeIds, mixedBusinessCodemodeIds)
-        ) {
-          return findToolOwner(ctxEntries, e)?.id ?? e.id;
+        const m = e.message as { role: string };
+        if (m.role === "user" || m.role === "bashExecution" || isVisibleLateBizToolResult(ctxEntries, e)) {
+          firstBizIdx = i;
+          break;
         }
       }
-      return null;
+      if (firstBizIdx < 0) return null;
+      const cutIdx = rewindCutForAllToolResults(ctxEntries, start, firstBizIdx);
+      return ctxEntries[cutIdx]!.id;
     };
 
     const makeBoundary = (win: number, reason: RolloverReason, curated: boolean, sections: HandoffSection[], items: CuratedItem[], firstKeptEntryId: string | null, isTidy: boolean): SessionBoundaryDraft[] => {
@@ -206,7 +235,9 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
         {
           type: "custom_message",
           customType: isTidy ? CT.tidyCont : CT.cont,
-          content: isTidy ? "Idle context tidy complete. Stop here and wait for the user." : "Context rollover complete. Continue seamlessly in the fresh window.",
+          content: isTidy
+            ? "Idle context tidy complete. Stop here and wait for the user."
+            : "Context rollover complete. Resume only unfinished user-requested work from this handoff; if the user's request is already complete or only rollover was requested, stop and wait for the user.",
           display: true,
           details: { piKind: "rollover", window: nextWin },
         },
@@ -230,12 +261,21 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
       scheduled = null;
       maintAttempt = 0;
       idleActive = false;
-      if (isExternal(ctx) || event.entries.some((e) => e.type === "compaction") || windowOf(ctx.sessionManager.getBranch()) !== p.window) { setBusy(); return undefined; }
+      const branch = ctx.sessionManager.getBranch();
+      if (isExternal(ctx) || event.entries.some((e) => e.type === "compaction") || windowOf(branch) !== p.window) { setBusy(); return undefined; }
+      // Decline commit if any context_edit persisted since scheduling (e.g. during turn_end) or in the same batch mutated/hid a source (INC1).
+      const postScheduleEdits = branch.slice(p.branchLen);
+      const invalidated =
+        postScheduleEdits.some((e) => e.type === "context_edit" && p.sourceIds.has(e.targetId)) ||
+        event.entries.some(
+          (e) => e.type === "context_edit" && typeof (e as { targetId?: unknown }).targetId === "string" && p.sourceIds.has((e as { targetId: string }).targetId),
+        );
+      if (invalidated) { setBusy(); return undefined; }
       const aborted = Boolean(ctx.signal?.aborted) || event.outcome === "aborted";
       if (onlyFallback ? (aborted || event.outcome !== "completed") : (aborted && p.reason !== "user")) { setBusy(); return undefined; }
       pendingCommit = true;
       setBusy();
-      return { entries: mergeBoundary(event.entries, makeBoundary(p.window, p.reason, true, p.sections, p.items, resolveCutId(ctx, p.leafId), wasTidy)), continue: true };
+      return { entries: mergeBoundary(event.entries, makeBoundary(p.window, p.reason, true, p.sections, p.items, resolveCutId(ctx, p.leafId, event.entries), wasTidy)), continue: true };
     };
 
     pi.registerTool({
@@ -251,6 +291,10 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
         }
         const branch = ctx.sessionManager.getBranch();
         const win = windowOf(branch);
+        if (scheduled && scheduled.window === win) {
+          const msg = `new_context refused: a rollover for window #${win + 1} is already scheduled; finish this turn to commit it.`;
+          return { content: [{ type: "text", text: msg }], details: { status: "refused", reason: msg } };
+        }
         const u = ctx.getContextUsage();
         const reason: RolloverReason = maintAttempt > 0 ? "fallback" : params.userRequested ? "user" : idleActive ? "host" : "model";
         if (reason === "model" && u?.tokens != null && u.tokens < cfg.minReclaimTokens) {
@@ -279,7 +323,9 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
           const msg = `new_context refused:\n- ${built.errors.join("\n- ")}`;
           return { content: [{ type: "text", text: msg }], details: { status: "refused", reason: msg } };
         }
-        scheduled = { window: win, reason, leafId: ctx.sessionManager.getLeafId(), sections: built.sections, items: built.items, summary: built.summary };
+        const sourceIds = new Set<string>();
+        for (const it of built.items) for (const s of it.sources) sourceIds.add(s);
+        scheduled = { window: win, reason, leafId: ctx.sessionManager.getLeafId(), branchLen: branch.length, sections: built.sections, items: built.items, sourceIds, summary: built.summary };
         setBusy();
         return {
           content: [{ type: "text", text: `Rollover scheduled for window #${win + 1} (${built.sections.length} sections, ${built.items.length} evidence items, ~${estimateTokens(built.summary)} tokens).` }],
@@ -291,11 +337,18 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
     pi.registerTool({
       name: "history",
       label: "History",
-      description: "Search, list, or read earlier entries on this branch across windows; id reads re-attach original images.",
+      description: "Search, list, or read earlier entries on this branch across windows (newest-first by default); id reads re-attach original images on page 1.",
       parameters: HISTORY_PARAMS,
       async execute(_id, params, _signal, _onUpdate, ctx) {
         for (const cmId of activeCodemodeCalls) curateInvokedInCodemode.add(cmId);
-        const res = queryHistory(ctx.sessionManager.getBranch(), params, cfg.excludeCustomTypes, cfg.historyReadMaxChars);
+        const res = queryHistory(
+          ctx.sessionManager.getBranch(),
+          params,
+          cfg.excludeCustomTypes,
+          cfg.historyReadMaxChars,
+          pureCurateCodemodeIds,
+          mixedBusinessCodemodeIds,
+        );
         return { content: [{ type: "text", text: res.text }, ...res.images], details: { imageCount: res.images.length } };
       },
     });
@@ -309,7 +362,20 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
       },
     });
 
-    pi.on("before_agent_start", (event) => ({ systemPrompt: `${event.systemPrompt}\n\n${GUIDANCE}` }));
+    pi.on("before_agent_start", (event) => {
+      cancelIdle();
+      const opts = (event as { systemPromptOptions?: { forceSystemPrompt?: string; sections?: Record<string, string> } }).systemPromptOptions;
+      if (opts) {
+        if (opts.forceSystemPrompt !== undefined) {
+          return opts.forceSystemPrompt.includes(GUIDANCE_TAGGED) ? undefined : { systemPrompt: `${opts.forceSystemPrompt}\n\n${GUIDANCE_TAGGED}` };
+        }
+        // SDK wraps each section key in <key>...</key>, so pass untagged body to avoid nested <pi_curate> tags (B1).
+        opts.sections = { ...opts.sections, pi_curate: GUIDANCE_BODY };
+        return undefined;
+      }
+      return { systemPrompt: `${event.systemPrompt}\n\n${GUIDANCE_TAGGED}` };
+    });
+
     pi.on("input", () => {
       cancelIdle();
       idleEligible = true;
@@ -329,6 +395,9 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
 
       const branch = ctx.sessionManager.getBranch();
       const win = windowOf(branch);
+      // Never start maintenance or emit reminders when a valid rollover for this window is already scheduled.
+      if (scheduled && scheduled.window === win) return undefined;
+
       const u = ctx.getContextUsage();
       const { reserveTokens, keepRecentTokens } = readCompactionSettings();
       const pw = physWindow(ctx, u);
@@ -344,31 +413,26 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
             continue: true,
           };
         }
+        const wasTidy = idleActive;
+        maintExhaustedWin = win;
         maintAttempt = 0;
-        const context = contextSlice(branch);
+        idleActive = false;
+        const edits = collectContextEdits(branch, event.entries as readonly { type?: string; targetId?: string; replacement?: ContextEditEntry["replacement"] }[]);
+        const context = contextSlice(branch, event.entries as readonly { type?: string; targetId?: string; replacement?: ContextEditEntry["replacement"] }[]);
+        const start = context[0]?.type === "compaction" ? 1 : 0;
         const last = context[0]?.type === "compaction" && isCurateDetails(context[0].details) ? context[0].details : null;
+        const survivingItems = (last?.items ?? []).filter((it) => !it.sources.some((sid) => edits.get(sid) === null));
         const effKeepRecent = pw > 0 ? Math.min(keepRecentTokens, Math.floor(pw * 0.25)) : keepRecentTokens;
-        let acc = 0;
-        let cutIdx = -1;
-        for (let i = context.length - 1; i >= 1; i--) {
-          acc += estimateTokens(JSON.stringify(context[i]));
-          if (acc >= effKeepRecent) { cutIdx = i; break; }
-        }
-        if (cutIdx < 1) { setBusy(); return undefined; }
-        // Rewind cutIdx past any assistant owner of toolResults in the kept tail (even across intervening custom entries, B9).
-        for (let i = cutIdx; i < context.length; i++) {
-          const owner = findToolOwner(context, context[i]!);
-          if (owner) {
-            const oi = context.indexOf(owner);
-            if (oi >= 1 && oi < cutIdx) cutIdx = oi;
-          }
-        }
+        const cut = start < context.length ? findCutPoint(context, start, context.length, effKeepRecent) : null;
+        let cutIdx = cut ? cut.firstKeptEntryIndex : -1;
+        if (cutIdx <= start || cutIdx >= context.length) { setBusy(); return undefined; }
+        cutIdx = rewindCutForAllToolResults(context, start, cutIdx);
+        if (cutIdx <= start) { setBusy(); return undefined; }
         const cutId = context[cutIdx]!.id;
         scheduled = null;
-        maintExhaustedWin = win;
         pendingCommit = true;
         setBusy();
-        return { entries: mergeBoundary(event.entries, makeBoundary(win, "fallback", false, last?.sections ?? [], last?.items ?? [], cutId, false)), continue: true };
+        return { entries: mergeBoundary(event.entries, makeBoundary(win, "fallback", false, last?.sections ?? [], survivingItems, cutId, wasTidy)), continue: true };
       }
 
       if (t.reminder > 0 && u.tokens >= t.reminder && remindedWin !== win && !idleActive) {
@@ -392,8 +456,9 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
         if (!u?.tokens || u.tokens < cfg.idleTidyMinContextTokens || u.tokens - 2_000 < cfg.idleTidyMinReclaimTokens) return;
         idleEligible = false;
         idleActive = true;
+        const reqId = ++idleReqId;
         setBusy();
-        pi.sendMessage({ customType: CT.idle, content: "[pi-curate] Idle context tidy: no user is waiting. Call new_context({ keepSections?, sections?, keep?, rewrites? }) in one step, or reply briefly to decline. Do not resume prior work.", display: true, details: { piKind: "protocol" } }, { triggerTurn: true });
+        pi.sendMessage({ customType: CT.idle, content: "[pi-curate] Idle context tidy: no user is waiting. Call new_context({ keepSections?, sections?, keep?, rewrites? }) in one step, or reply briefly to decline. Do not resume prior work.", display: true, details: { piKind: "protocol", window: windowOf(ctx.sessionManager.getBranch()), reqId } }, { triggerTurn: true });
       }, cfg.idleTidyAfterMinutes * 60_000);
     });
 
@@ -405,12 +470,24 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
     pi.on("session_tree", resetSession);
     pi.on("session_start", resetSession);
     pi.on("session_shutdown", resetSession);
-    pi.on("context", (event) => ({
-      messages: event.messages.filter((m) => {
-        const ct = (m as { customType?: string }).customType;
-        return !(ct === CT.reminder || ct === CT.idle || ct === CT.maint) || m === event.messages[event.messages.length - 1];
-      }),
-    }));
+    pi.on("context", (event, ctx) => {
+      const win = windowOf(ctx.sessionManager.getBranch());
+      for (const m of event.messages) {
+        if ((m as { role?: string }).role !== "custom") continue;
+        const cm = m as { customType?: string; content?: unknown; details?: { window?: number; attempt?: number; reqId?: number } };
+        if (cm.customType === CT.maint) {
+          if (maintAttempt > 0 && cm.details?.window === win && cm.details?.attempt === maintAttempt) continue;
+          cm.content = `[pi-curate] (earlier maintenance request #${cm.details?.attempt ?? "?"} — inactive; no action required)`;
+        } else if (cm.customType === CT.idle) {
+          if (idleActive && cm.details?.window === win && cm.details?.reqId === idleReqId) continue;
+          cm.content = "[pi-curate] (earlier idle context tidy — expired; no action required)";
+        } else if (cm.customType === CT.reminder) {
+          if (cm.details?.window === win && maintAttempt === 0 && !scheduled) continue;
+          cm.content = "[pi-curate] (earlier rollover reminder — expired; no action required)";
+        }
+      }
+      return undefined;
+    });
   };
 }
 

@@ -52,6 +52,7 @@ async function createHost(opts: {
   keepRecentTokens?: number;
   codemodeVars?: () => string | null;
   extraBefore?: ExtensionFactory[];
+  extraAfter?: ExtensionFactory[];
 }) {
   const agentDir = join(tmpRoot, `run-${++seq}`);
   mkdirSync(agentDir, { recursive: true });
@@ -109,6 +110,7 @@ async function createHost(opts: {
       ...(opts.extraBefore ?? []),
       createPiCurateExtension({ config: { minReclaimTokens: 0, ...opts.curateConfig }, scheduleIdle }),
       extra,
+      ...(opts.extraAfter ?? []),
     ],
   });
   await resourceLoader.reload();
@@ -220,8 +222,8 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       sections: { Task: "Test v3" },
       keep: ["1.B吧  别做复杂逻辑", "COMMIT_OK_abc1234", "PATCH_RECEIPT_987"],
       rewrites: [
-        { label: "Auto First", body: "A" },
-        { id: "w2-item-1", label: "Explicit Second", body: "E" },
+        { label: "Auto First", body: "A", anchors: ["u-1"] },
+        { id: "w2-item-1", label: "Explicit Second", body: "E", anchors: ["u-1"] },
       ],
     });
     expect(ok.ok).toBe(true);
@@ -512,7 +514,7 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
 
     // history({ list }) shows clean user prompt preview, while history({ id }) still returns raw un-folded skill body
     const listed = queryHistory(entries, { list: true }, [], 12_000).text;
-    expect(listed).toContain("[u-exp] (user) `$be-superintelligent` `$move-37` 能把我们代码量砍到只剩十分之一而维持功能不变么");
+    expect(listed).toContain("[u-exp] (w1 user) `$be-superintelligent` `$move-37` 能把我们代码量砍到只剩十分之一而维持功能不变么");
     const rawRead = queryHistory(entries, { id: "u-exp" }, [], 12_000).text;
     expect(rawRead).toContain("Huge skill instructions");
   });
@@ -595,5 +597,385 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       keep: ["HEAD_MARKER_BEGIN"],
     });
     expect(disabled.ok).toBe(true);
+  });
+
+  test("matches folded [skill: ...] anchors, allows fallback truncation, enforces rewrite anchors & old-window IDs, and hardens history()", () => {
+    const bigLog = `FALLBACK_LOG_HEAD ${"line_of_stack_trace ".repeat(700)} FALLBACK_LOG_TAIL`;
+    const skillTurn = `<skill name="ego-browser" location="/tmp/ego/SKILL.md">\nlong docs\n</skill>\n\nOpen the page`;
+    const hiddenImg = mkEntry({
+      id: "u-hidden",
+      type: "message",
+      message: { role: "user", content: [{ type: "text", text: "TOP_SECRET_OMITTED" }, { type: "image", data: TINY_PNG_B64, mimeType: "image/png" }], timestamp: 1 },
+    });
+    const w1Bash = mkEntry({
+      id: "b-1",
+      type: "message",
+      message: { role: "bashExecution", command: "git status", output: "On branch main\nBASH_UNIQUE_TOKEN_77", timestamp: 2 },
+    });
+    const w1ImgLong = mkEntry({
+      id: "u-img-long",
+      type: "message",
+      message: { role: "user", content: [{ type: "text", text: "A".repeat(200) + "NEEDLE_MID_99" + "B".repeat(200) }, { type: "image", data: TINY_PNG_B64, mimeType: "image/png" }], timestamp: 3 },
+    });
+    const comp = mkEntry({
+      id: "c-2",
+      type: "compaction",
+      summary: "W2",
+      firstKeptEntryId: null,
+      tokensBefore: 50_000,
+      details: { kind: CURATE_KIND, version: 1, window: 2, reason: "user", curated: true, sections: [], items: [] },
+    });
+    const omitEdit = mkEntry({ id: "ce-1", type: "context_edit", targetId: "u-hidden", replacement: null });
+    const dupEntries = Array.from({ length: 6 }, (_, i) =>
+      mkEntry({ id: `u-dup-${i}`, type: "message", message: { role: "user", content: `REPEATED_TOKEN item ${i}`, timestamp: 10 + i } }),
+    );
+    const w2Skill = mkEntry({ id: "u-sk", type: "message", message: { role: "user", content: skillTurn, timestamp: 20 } });
+    const w2Big = mkEntry({ id: "u-big", type: "message", message: { role: "user", content: bigLog, timestamp: 21 } });
+    const histCall = mkEntry({
+      id: "a-hist",
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-h", name: "history", arguments: { query: "BASH_UNIQUE_TOKEN_77" } }], timestamp: 22 },
+    });
+    const histRes = mkEntry({
+      id: "t-hist",
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-h", toolName: "history", content: [{ type: "text", text: "BASH_UNIQUE_TOKEN_77" }], isError: false, timestamp: 23 },
+    });
+
+    const branch: SessionEntry[] = [hiddenImg, w1Bash, w1ImgLong, comp, omitEdit, ...dupEntries, w2Skill, w2Big, histCall, histRes];
+    const w2Ctx: SessionEntry[] = [comp, ...dupEntries, w2Skill, w2Big, histCall, histRes];
+
+    // 1. Folded [skill: ego-browser] anchor resolves cleanly, old-window readable ID works in rewrites, and summary carries historical-note banner
+    const ok = buildHandoff({
+      window: 2,
+      reason: "user",
+      context: w2Ctx,
+      branch,
+      excludeTypes: [],
+      maxHandoffTokens: 32_000,
+      sections: { Task: "Verify fixes" },
+      keep: ["[skill: ego-browser]"],
+      rewrites: [{ id: "from-w1", label: "Bash from W1", body: "Checked main branch.", anchors: ["b-1"] }],
+    });
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.items.map((i) => i.id)).toEqual(["u-sk", "from-w1"]);
+      expect(ok.items[1]!.sources).toEqual(["b-1"]);
+      expect(ok.summary).toContain("Historical evidence and notes only");
+    }
+
+    // 2. Rewrites reject missing anchors & >5 ambiguous matches (no silent slicing)
+    const badRw = buildHandoff({
+      window: 2,
+      reason: "user",
+      context: w2Ctx,
+      branch,
+      excludeTypes: [],
+      maxHandoffTokens: 32_000,
+      rewrites: [
+        { label: "Unbacked", body: "Just a note" },
+        { label: "Too many", body: "Matches 6", anchors: ["REPEATED_TOKEN"] },
+      ],
+    });
+    expect(badRw.ok).toBe(false);
+    if (!badRw.ok) {
+      expect(badRw.errors.some((e) => e.includes("requires at least one anchor"))).toBe(true);
+      expect(badRw.errors.some((e) => e.includes("matched 6 entries"))).toBe(true);
+    }
+
+    // 3. Under reason: "fallback", oversized keep truncates instead of failing the handoff
+    const fb = buildHandoff({
+      window: 2,
+      reason: "fallback",
+      context: w2Ctx,
+      branch,
+      excludeTypes: [],
+      maxHandoffTokens: 32_000,
+      sections: { Task: "Forced rollover" },
+      keep: ["FALLBACK_LOG_HEAD"],
+    });
+    expect(fb.ok).toBe(true);
+    if (fb.ok) expect(fb.items[0]!.body).toContain("truncated under forced rollover");
+
+    // 4. queryHistory honors context_edit(null), reads bashExecution, attaches images only on offset 0, defaults newest, filters window, excludes history echoes, and shows match-centered snippets
+    const hiddenRead = queryHistory(branch, { id: "u-hidden" }, [], 12_000);
+    expect(hiddenRead.text).toContain("not found");
+    expect(hiddenRead.images).toHaveLength(0);
+    expect(queryHistory(branch, { query: "TOP_SECRET_OMITTED" }, [], 12_000).text).toContain("0 hit(s)");
+
+    const bashRead = queryHistory(branch, { id: "b-1" }, [], 12_000);
+    expect(bashRead.text).toContain("(bash)");
+    expect(bashRead.text).toContain("BASH_UNIQUE_TOKEN_77");
+
+    const bashSearch = queryHistory(branch, { query: "BASH_UNIQUE_TOKEN_77" }, [], 12_000).text;
+    expect(bashSearch).toContain("1 hit(s)");
+    expect(bashSearch).toContain("[b-1] (w1 bash)");
+    expect(bashSearch).not.toContain("t-hist");
+
+    const page1 = queryHistory(branch, { id: "u-img-long", offset: 0 }, [], 100);
+    const page2 = queryHistory(branch, { id: "u-img-long", offset: 100 }, [], 100);
+    expect(page1.images).toHaveLength(1);
+    expect(page2.images).toHaveLength(0);
+
+    const midSearch = queryHistory(branch, { query: "NEEDLE_MID_99" }, [], 12_000).text;
+    expect(midSearch).toContain("NEEDLE_MID_99");
+
+    const w1Only = queryHistory(branch, { list: true, window: 1 }, [], 12_000).text;
+    expect(w1Only).toContain("[window #1]");
+    expect(w1Only).toContain("[u-img-long] (w1 user)");
+    expect(w1Only).not.toContain("u-sk");
+    // newest-first ordering puts u-img-long before b-1
+    expect(w1Only.indexOf("u-img-long")).toBeLessThan(w1Only.indexOf("b-1"));
+  });
+
+  test("preserves sibling systemPrompt sections, blocks duplicate scheduled rollovers, suppresses maintenance when scheduled, rewinds cut past late user+delayed toolResult, and keeps active maintenance visible", async () => {
+    let dupRefusal = "";
+    const otherSectionExt: ExtensionFactory = (pi) => {
+      pi.on("before_agent_start", (event) => {
+        const opts = (event as { systemPromptOptions?: { sections?: Record<string, string> } }).systemPromptOptions;
+        if (opts) opts.sections = { ...opts.sections, sibling_ext: "<sibling_ext>SIBLING_SECTION_OK</sibling_ext>" };
+      });
+    };
+
+    // Part 1: Sibling systemPrompt section survival (registered AFTER pi-curate too), duplicate new_context refusal, and no maintenance override when scheduled above hard threshold
+    const host1 = await createHost({
+      contextWindow: 8_000,
+      extraAfter: [otherSectionExt],
+      curateConfig: { fallbackThresholdTokens: 100, reminderThresholdTokens: 50, minReclaimTokens: 0 },
+      responses: (seen) => [
+        record(seen, fauxAssistantMessage([
+          fauxToolCall("new_context", { userRequested: true, sections: { Task: "Scheduled cleanly" } }),
+        ])),
+        record(seen, fauxAssistantMessage([
+          fauxToolCall("new_context", { userRequested: true, sections: { Task: "Duplicate attempt" } }),
+        ])),
+        record(seen, (ctx) => {
+          const dupMsg = ctx.messages.find((m) => m.role === "toolResult" && m.toolName === "new_context" && JSON.stringify(m.content).includes("already scheduled"));
+          if (dupMsg) dupRefusal = JSON.stringify(dupMsg.content);
+          return fauxAssistantMessage("Wrapping turn before commit.");
+        }),
+        record(seen, fauxAssistantMessage("Resumed in W2.")),
+      ],
+    });
+    try {
+      await host1.session.prompt("Trigger user rollover even over fallback threshold.");
+      await host1.session.waitForIdle();
+      const firstSys = JSON.stringify(host1.seen[0]?.messages.filter((m) => m.role === "system") ?? []);
+      expect(firstSys).toContain("<sibling_ext>SIBLING_SECTION_OK</sibling_ext>");
+      expect(firstSys).toContain("<pi_curate>");
+      expect(dupRefusal).toContain("already scheduled");
+      const branch = host1.sessionManager.getBranch();
+      const w1Maint = branch.filter((e) => e.type === "custom_message" && e.customType === "pi-curate/maintenance" && (e.details as { window?: number } | undefined)?.window === 1);
+      expect(w1Maint).toHaveLength(0);
+      const cont = branch.find((e) => e.type === "custom_message" && e.customType === "pi-curate/continue");
+      expect(cont && cont.type === "custom_message" ? String(cont.content) : "").toContain("Resume only unfinished user-requested work");
+    } finally {
+      host1.session.dispose();
+    }
+
+    // Part 2: Late user message followed by a delayed toolResult whose owner precedes the user message must rewind cut to owner (no orphan)
+    let sm2: SessionManager | null = null;
+    let delayedOwnerId: string | null = null;
+    let injectedLateUser = false;
+    const host2 = await createHost({
+      responses: (seen) => [
+        record(seen, fauxAssistantMessage([
+          fauxToolCall("new_context", { userRequested: true, sections: { Task: "Cut safety" } }),
+          fauxToolCall("dump", { tag: "DELAYED_SIBLING_TOOL", size: 5 }),
+        ])),
+        record(seen, fauxAssistantMessage("Closing turn.")),
+        record(seen, fauxAssistantMessage("Window 2 ok.")),
+      ],
+      extraAfter: [
+        (pi) => {
+          pi.on("tool_execution_end", (ev, ctx) => {
+            if (ev.toolName === "new_context" && !injectedLateUser) {
+              injectedLateUser = true;
+              const lastA = [...ctx.sessionManager.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "assistant");
+              if (lastA) delayedOwnerId = lastA.id;
+              // Simulate a late user message appended AFTER new_context scheduled but BEFORE sibling dump's toolResult
+              sm2?.appendMessage({ role: "user", content: "Late user message before delayed toolResult", timestamp: Date.now() });
+            }
+          });
+        },
+      ],
+    });
+    sm2 = host2.sessionManager;
+    try {
+      await host2.session.prompt("Test orphan prevention.");
+      await host2.session.waitForIdle();
+      const branch = host2.sessionManager.getBranch();
+      const comp = branch.find((e) => e.type === "compaction");
+      expect(comp).toBeDefined();
+      expect(delayedOwnerId).toBeTruthy();
+      expect(comp && comp.type === "compaction" && comp.firstKeptEntryId).toBeTruthy();
+      if (comp && comp.type === "compaction" && comp.firstKeptEntryId) {
+        const cutIdx = branch.findIndex((e) => e.id === comp.firstKeptEntryId);
+        const compIdx = branch.findIndex((e) => e.id === comp.id);
+        const kept = branch.slice(cutIdx, compIdx);
+        expect(kept.some((e) => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "dump")).toBe(true);
+        expect(kept.some((e) => e.id === delayedOwnerId)).toBe(true);
+      }
+    } finally {
+      host2.session.dispose();
+    }
+
+    // Part 3: Active maintenance message remains visible even when followed by another custom message in context
+    const trailingNoteExt: ExtensionFactory = (pi) => {
+      pi.on("turn_end", (event) => {
+        if (event.entries.some((e) => e.type === "custom_message" && e.customType === "pi-curate/maintenance")) {
+          return {
+            entries: [...event.entries, { type: "custom_message", customType: "biz/trailing", content: "Trailing note after maintenance", display: true }],
+          };
+        }
+        return undefined;
+      });
+    };
+    const host3 = await createHost({
+      contextWindow: 8_000,
+      extraAfter: [trailingNoteExt],
+      curateConfig: { fallbackThresholdTokens: 50, reminderThresholdTokens: 20, minReclaimTokens: 0 },
+      responses: (seen) => [
+        record(seen, fauxAssistantMessage("Normal reply exceeding tiny threshold.")),
+        record(seen, fauxAssistantMessage([
+          fauxToolCall("new_context", { sections: { Task: "Answered maintenance #1" } }),
+        ])),
+        record(seen, fauxAssistantMessage("Done.")),
+        record(seen, fauxAssistantMessage("W2 ready.")),
+      ],
+    });
+    try {
+      await host3.session.prompt("Push over 50 tokens: " + "word ".repeat(80));
+      await host3.session.waitForIdle();
+      const turn2Msgs = JSON.stringify(host3.seen[1]?.messages ?? []);
+      expect(turn2Msgs).toContain("Trailing note after maintenance");
+      expect(turn2Msgs).toContain("Forced rollover limit reached");
+    } finally {
+      host3.session.dispose();
+    }
+  });
+
+  test("fixes review VIGI findings: single <pi_curate> tag (B1), short multiline matchSnippet & native compaction window numbering (B12), hidden inherited item suppression (B8), sections-only banner (B2), tiny fallback budget non-empty (B11), budget breakdown, and post-schedule turn_end context_edit invalidation (INC1)", async () => {
+    // B12: short multiline bash matchSnippet + multiple native compactions window alignment
+    const nativeBranch: SessionEntry[] = [
+      mkEntry({ id: "b-short", type: "message", message: { role: "bashExecution", command: "git status", output: "On branch main", timestamp: 1 } }),
+      mkEntry({ id: "nc-1", type: "compaction", summary: "native 1", firstKeptEntryId: null, tokensBefore: 1000 }),
+      mkEntry({ id: "nc-2", type: "compaction", summary: "native 2", firstKeptEntryId: null, tokensBefore: 1000 }),
+      mkEntry({ id: "u-w3", type: "message", message: { role: "user", content: "Post second native checkpoint", timestamp: 2 } }),
+    ];
+    const shortHit = queryHistory(nativeBranch, { query: "On branch main" }, [], 12_000).text;
+    expect(shortHit).toContain("$ git status On branch main");
+    const w3Hit = queryHistory(nativeBranch, { query: "Post second", window: 3 }, [], 12_000).text;
+    expect(w3Hit).toContain("[u-w3] (w3 user)");
+
+    // B8: inherited item whose backing source is hidden by context_edit(null) must not propagate
+    const w1Secret = mkEntry({ id: "u-sec", type: "message", message: { role: "user", content: "SECRET_PHRASE_XYZ", timestamp: 1 } });
+    const compWithSec = mkEntry({
+      id: "c-sec",
+      type: "compaction",
+      summary: "W2",
+      firstKeptEntryId: null,
+      tokensBefore: 10_000,
+      details: {
+        kind: CURATE_KIND,
+        version: 1,
+        window: 2,
+        reason: "user",
+        curated: true,
+        sections: [{ name: "Task", body: "Keep going", window: 2 }],
+        items: [{ id: "u-sec", kind: "verbatim", label: "[user] SECRET", body: "SECRET_PHRASE_XYZ", sources: ["u-sec"], window: 2 }],
+      },
+    });
+    const hideSec = mkEntry({ id: "ce-hide", type: "context_edit", targetId: "u-sec", replacement: null });
+    const hideRes = buildHandoff({
+      window: 2,
+      reason: "user",
+      context: [compWithSec],
+      branch: [w1Secret, compWithSec, hideSec],
+      excludeTypes: [],
+      maxHandoffTokens: 32_000,
+      keepSections: ["Task"],
+      keep: ["u-sec"],
+    });
+    expect(hideRes.ok).toBe(false);
+
+    // B2: sections-only handoff still includes historical-notes banner; budget error includes largest breakdown
+    const secOnly = buildHandoff({
+      window: 2,
+      reason: "user",
+      context: [compWithSec],
+      branch: [compWithSec],
+      excludeTypes: [],
+      maxHandoffTokens: 32_000,
+      sections: { Task: "Only section" },
+    });
+    expect(secOnly.ok).toBe(true);
+    if (secOnly.ok) expect(secOnly.summary).toContain("Historical handoff notes only");
+
+    const overBudget = buildHandoff({
+      window: 2,
+      reason: "user",
+      context: [compWithSec],
+      branch: [compWithSec],
+      excludeTypes: [],
+      maxHandoffTokens: 1_024,
+      sections: { HugeState: "word ".repeat(1_600), SmallTask: "tiny" },
+    });
+    expect(overBudget.ok).toBe(false);
+    if (!overBudget.ok) expect(overBudget.errors[0]).toContain("section:HugeState");
+
+    // B11: tiny fallback keep budget still preserves non-empty truncated text
+    const tinyFb = buildHandoff({
+      window: 1,
+      reason: "fallback",
+      context: [w1Secret],
+      branch: [w1Secret],
+      excludeTypes: [],
+      maxHandoffTokens: 32_000,
+      maxKeepItemTokens: 16,
+      sections: { Task: "Tiny" },
+      keep: ["SECRET_PHRASE_XYZ"],
+    });
+    expect(tinyFb.ok).toBe(true);
+    if (tinyFb.ok) expect(tinyFb.items[0]!.body.length).toBeGreaterThan(0);
+
+    // B1 & INC1: single <pi_curate> wrapper in structured system prompt + turn_end context_edit invalidates pending settle commit
+    let targetUserId: string | null = null;
+    const hideOnTurnEnd: ExtensionFactory = (pi) => {
+      let emitted = false;
+      pi.on("turn_end", (event, ctx) => {
+        if (!emitted && targetUserId && ctx.sessionManager.getBranch().some((e) => e.id === targetUserId)) {
+          emitted = true;
+          return { entries: [...event.entries, { type: "context_edit", targetId: targetUserId, replacement: null }] };
+        }
+        return undefined;
+      });
+    };
+    const host = await createHost({
+      extraAfter: [hideOnTurnEnd],
+      responses: (seen) => [
+        record(seen, (ctx) => {
+          const u = host.sessionManager.getBranch().find((e) => e.type === "message" && e.message.role === "user");
+          if (u) targetUserId = u.id;
+          void ctx;
+          return fauxAssistantMessage([
+            fauxToolCall("new_context", { userRequested: true, sections: { Task: "Keep receipt" }, keep: ["RECEIPT_FOR_TURN_END_HIDE"] }),
+          ]);
+        }),
+        record(seen, fauxAssistantMessage("Turn finished after scheduling.")),
+      ],
+    });
+    try {
+      await host.session.prompt("RECEIPT_FOR_TURN_END_HIDE please keep me.");
+      await host.session.waitForIdle();
+      const firstSys = JSON.stringify(host.seen[0]?.messages.filter((m) => m.role === "system") ?? []);
+      expect(firstSys.match(/<pi_curate>/g)?.length ?? 0).toBe(1);
+      expect(firstSys.match(/<\/pi_curate>/g)?.length ?? 0).toBe(1);
+      const branch = host.sessionManager.getBranch();
+      expect(branch.some((e) => e.type === "context_edit" && e.targetId === targetUserId)).toBe(true);
+      expect(branch.some((e) => e.type === "compaction")).toBe(false);
+    } finally {
+      host.session.dispose();
+    }
   });
 });
