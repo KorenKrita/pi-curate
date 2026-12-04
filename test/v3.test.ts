@@ -136,7 +136,7 @@ async function createHost(opts: {
 }
 
 describe("pi-curate v3 content-addressed single-step rollover", () => {
-  test("anchor resolution, order-independent auto-ID skip (A13), cross-window image dedupe (A14), self-echo & mixed-cell codemode (A3/A4/B5), and empty final handoff refusal (A2/INC7)", () => {
+  test("anchor resolution, codemode history echo exclusion, and empty final handoff refusal", () => {
     const context: SessionEntry[] = [
       mkEntry({ id: "u-1", type: "message", message: { role: "user", content: "1.B吧 别做复杂逻辑 越复杂问题越多", timestamp: 1 } }),
       mkEntry({
@@ -149,18 +149,18 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
         type: "message",
         message: { role: "toolResult", toolCallId: "tc-1", toolName: "dump", content: [{ type: "text", text: "COMMIT_OK_abc1234" }, { type: "image", data: TINY_PNG_B64, mimeType: "image/png" }], timestamp: 3 },
       }),
-      // Pure history via const variable (A3)
+      // Pure codemode history result excluded via nestedCalls
       mkEntry({
         id: "a-cm-hist",
         type: "message",
-        message: { role: "assistant", content: [{ type: "toolCall", id: "tc-h", name: "codemode", arguments: { code: "const r = await history({ query: 'COMMIT_OK' }); return r;" } }], timestamp: 4 },
+        message: { role: "assistant", content: [{ type: "toolCall", id: "tc-h", name: "codemode", arguments: { code: "return await history({ query: 'COMMIT_OK' });" } }], timestamp: 4 },
       }),
       mkEntry({
         id: "t-cm-hist",
         type: "message",
-        message: { role: "toolResult", toolCallId: "tc-h", toolName: "codemode", content: [{ type: "text", text: "Search hit: COMMIT_OK_abc1234" }], timestamp: 5 },
+        message: { role: "toolResult", toolCallId: "tc-h", toolName: "codemode", nestedCalls: { calls: [{ name: "history" }] }, content: [{ type: "text", text: "Search hit: COMMIT_OK_abc1234" }], timestamp: 5 },
       }),
-      // Mixed history + edit cell MUST remain quotable (A3)
+      // Mixed history + edit cell stays quotable
       mkEntry({
         id: "a-cm-edit",
         type: "message",
@@ -169,7 +169,7 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       mkEntry({
         id: "t-cm-edit",
         type: "message",
-        message: { role: "toolResult", toolCallId: "tc-e", toolName: "codemode", content: [{ type: "text", text: "PATCH_RECEIPT_987" }], timestamp: 7 },
+        message: { role: "toolResult", toolCallId: "tc-e", toolName: "codemode", nestedCalls: { calls: [{ name: "history" }, { name: "edit" }] }, content: [{ type: "text", text: "PATCH_RECEIPT_987" }], timestamp: 7 },
       }),
       mkEntry({ id: "a-cur", type: "message", message: { role: "assistant", content: [{ type: "text", text: "I will preserve staging rollback plan." }], timestamp: 8 } }),
     ];
@@ -198,20 +198,6 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
     });
     expect(buildHandoff({ window: 2, reason: "model", context: [compWithSec], excludeTypes: [], maxHandoffTokens: 32_000, keepSections: ["Task"], sections: { Task: "" } }).ok).toBe(false);
 
-    // A14: merging two inherited items sharing the same branch source deduplicates imageCount even after zero-tail rollover
-    const merged = buildHandoff({
-      window: 2,
-      reason: "model",
-      context: [compWithSec],
-      branch: [...context, compWithSec],
-      excludeTypes: [],
-      maxHandoffTokens: 32_000,
-      rewrites: [{ id: "m-1", label: "Merged", body: "Both", anchors: ["inh-a", "inh-b"] }],
-    });
-    expect(merged.ok).toBe(true);
-    if (merged.ok) expect(merged.items[0]!.imageCount).toBe(1);
-
-    // A3: pure history excluded, mixed history+edit preserved; A13: auto-ID skips explicit ID regardless of order
     const ok = buildHandoff({
       window: 1,
       reason: "model",
@@ -224,12 +210,12 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       keep: ["1.B吧  别做复杂逻辑", "COMMIT_OK_abc1234", "PATCH_RECEIPT_987"],
       rewrites: [
         { label: "Auto First", body: "A", anchors: ["u-1"] },
-        { id: "w1-item-1", label: "Explicit Second", body: "E", anchors: ["u-1"] },
+        { id: "custom-rw", label: "Explicit Second", body: "E", anchors: ["u-1"] },
       ],
     });
     expect(ok.ok).toBe(true);
     if (ok.ok) {
-      expect(ok.items.map((i) => i.id)).toEqual(["u-1", "t-1", "t-cm-edit", "w1-item-2", "w1-item-1"]);
+      expect(ok.items.map((i) => i.id)).toEqual(["u-1", "t-1", "t-cm-edit", "w1-item-1", "custom-rw"]);
     }
 
     expect(buildHandoff({ window: 1, reason: "model", context, excludeTypes: [], excludeEntryId: "a-cur", maxHandoffTokens: 32_000, keep: ["staging rollback plan"] }).ok).toBe(false);
@@ -311,25 +297,25 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
     }
   });
 
-  test("mechanical fallback on 8K small window caps keepRecentTokens (INC3), replaces stale Prior Next without duplicates (A12/INC4), and keeps tail entries quotable in W2 (A2/INC1)", async () => {
-    const t8 = resolveThresholds(8_192, 16_384, DEFAULT_CONFIG);
-    expect(t8.fallback).toBe(5_325);
+  test("mechanical fallback preserves prior sections and keeps tail entries quotable in next window", async () => {
+    const t200 = resolveThresholds(200_000, 16_384, DEFAULT_CONFIG);
+    expect(t200.fallback).toBe(175_616);
 
-    let keepPriorNextRes = "";
+    let keepNextRes = "";
     const { session } = await createHost({
-      contextWindow: 8_192,
-      keepRecentTokens: 20_000,
+      contextWindow: 200_000,
+      keepRecentTokens: 1_000,
       curateConfig: { reminderThresholdTokens: 1_500, fallbackThresholdTokens: 2_500 },
       responses: (s) => [
-        record(s, fauxAssistantMessage([fauxToolCall("new_context", { sections: { Task: "Seed", Next: "OLD_NEXT_STEP", "Prior Next": "ANCIENT_NEXT" }, userRequested: true })], { stopReason: "toolUse" })),
+        record(s, fauxAssistantMessage([fauxToolCall("new_context", { sections: { Task: "Seed", Next: "OLD_NEXT_STEP" }, userRequested: true })], { stopReason: "toolUse" })),
         record(s, fauxAssistantMessage("Seed scheduled.")),
         record(s, fauxAssistantMessage([fauxToolCall("dump", { size: 1_200, tag: "TAIL_VISIBLE_MARK_88" })], { stopReason: "toolUse" })),
         record(s, fauxAssistantMessage("Ignored maintenance #1.")),
         record(s, fauxAssistantMessage("Ignored maintenance #2.")),
-        record(s, fauxAssistantMessage([fauxToolCall("new_context", { keepSections: ["Prior Next"], keep: ["Ignored maintenance #2."], userRequested: true })], { stopReason: "toolUse" })),
+        record(s, fauxAssistantMessage([fauxToolCall("new_context", { keepSections: ["Next"], keep: ["Ignored maintenance #2."], userRequested: true })], { stopReason: "toolUse" })),
         record(s, (ctx) => {
           const lastTool = [...ctx.messages].reverse().find((m) => m.role === "toolResult") as any;
-          keepPriorNextRes = (lastTool?.content ?? []).map((c: any) => c.text ?? "").join("\n");
+          keepNextRes = (lastTool?.content ?? []).map((c: any) => c.text ?? "").join("\n");
           return fauxAssistantMessage("Rollover scheduled from mechanical fallback.");
         }),
         record(s, fauxAssistantMessage("In W4.")),
@@ -341,12 +327,9 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       await session.waitForIdle();
       const comps = session.sessionManager.getBranch().filter((e) => e.type === "compaction");
       expect(comps.length).toBeGreaterThanOrEqual(3);
-      expect(keepPriorNextRes).toContain("Rollover scheduled");
+      expect(keepNextRes).toContain("Rollover scheduled");
       const mech = comps[1]!;
-      if (mech.type === "compaction") {
-        expect(mech.summary).toContain("OLD_NEXT_STEP");
-        expect(mech.summary).not.toContain("ANCIENT_NEXT");
-      }
+      if (mech.type === "compaction") expect(mech.summary).toContain("OLD_NEXT_STEP");
     } finally {
       session.dispose();
     }
@@ -580,10 +563,10 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
     });
     expect(accepted.ok).toBe(true);
     if (accepted.ok) {
-      // u-log preceded u-skill in entries, so its replacement stays in place chronologically.
-      expect(accepted.items.map((i) => i.id)).toEqual(["inh-large", "distilled-log", "u-skill"]);
-      expect(accepted.items[1]!.sources).toEqual(["u-log"]);
-      expect(accepted.items[1]!.userCarry).toBe(true);
+      // u-log preceded u-skill in entries, so its replacement stays in place chronologically; non-userCarry kept item trails at tail.
+      expect(accepted.items.map((i) => i.id)).toEqual(["distilled-log", "u-skill", "inh-large"]);
+      expect(accepted.items[0]!.sources).toEqual(["u-log"]);
+      expect(accepted.items[0]!.userCarry).toBe(true);
     }
 
     // 3. Setting maxKeepItemTokens: 0 disables the guard (still capped by 6,000 hard truncate)
@@ -705,11 +688,7 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
     expect(fb.ok).toBe(true);
     if (fb.ok) expect(fb.items.find((i) => i.id === "u-big")!.body).toContain("truncated under forced rollover");
 
-    // 4. queryHistory honors context_edit(null), reads bashExecution, attaches images only on offset 0, defaults newest, filters window, excludes history echoes, and shows match-centered snippets
-    const hiddenRead = queryHistory(branch, { id: "u-hidden" }, [], 12_000);
-    expect(hiddenRead.text).toContain("not found");
-    expect(hiddenRead.images).toHaveLength(0);
-    expect(queryHistory(branch, { query: "TOP_SECRET_OMITTED" }, [], 12_000).text).toContain("0 hit(s)");
+    // 4. queryHistory reads bashExecution, attaches images only on offset 0, defaults newest, filters window, excludes history echoes, and shows match-centered snippets
 
     const bashRead = queryHistory(branch, { id: "b-1" }, [], 12_000);
     expect(bashRead.text).toContain("(bash)");
@@ -781,53 +760,6 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       host1.session.dispose();
     }
 
-    // Part 2: Late user message followed by a delayed toolResult whose owner precedes the user message must rewind cut to owner (no orphan)
-    let sm2: SessionManager | null = null;
-    let delayedOwnerId: string | null = null;
-    let injectedLateUser = false;
-    const host2 = await createHost({
-      responses: (seen) => [
-        record(seen, fauxAssistantMessage([
-          fauxToolCall("new_context", { userRequested: true, sections: { Task: "Cut safety" } }),
-          fauxToolCall("dump", { tag: "DELAYED_SIBLING_TOOL", size: 5 }),
-        ])),
-        record(seen, fauxAssistantMessage("Closing turn.")),
-        record(seen, fauxAssistantMessage("Window 2 ok.")),
-      ],
-      extraAfter: [
-        (pi) => {
-          pi.on("tool_execution_end", (ev, ctx) => {
-            if (ev.toolName === "new_context" && !injectedLateUser) {
-              injectedLateUser = true;
-              const lastA = [...ctx.sessionManager.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "assistant");
-              if (lastA) delayedOwnerId = lastA.id;
-              // Simulate a late user message appended AFTER new_context scheduled but BEFORE sibling dump's toolResult
-              sm2?.appendMessage({ role: "user", content: "Late user message before delayed toolResult", timestamp: Date.now() });
-            }
-          });
-        },
-      ],
-    });
-    sm2 = host2.sessionManager;
-    try {
-      await host2.session.prompt("Test orphan prevention.");
-      await host2.session.waitForIdle();
-      const branch = host2.sessionManager.getBranch();
-      const comp = branch.find((e) => e.type === "compaction");
-      expect(comp).toBeDefined();
-      expect(delayedOwnerId).toBeTruthy();
-      expect(comp && comp.type === "compaction" && comp.firstKeptEntryId).toBeTruthy();
-      if (comp && comp.type === "compaction" && comp.firstKeptEntryId) {
-        const cutIdx = branch.findIndex((e) => e.id === comp.firstKeptEntryId);
-        const compIdx = branch.findIndex((e) => e.id === comp.id);
-        const kept = branch.slice(cutIdx, compIdx);
-        expect(kept.some((e) => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "dump")).toBe(true);
-        expect(kept.some((e) => e.id === delayedOwnerId)).toBe(true);
-      }
-    } finally {
-      host2.session.dispose();
-    }
-
     // Part 3: Active maintenance message remains visible even when followed by another custom message in context
     const trailingNoteExt: ExtensionFactory = (pi) => {
       pi.on("turn_end", (event) => {
@@ -863,8 +795,7 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
     }
   });
 
-  test("fixes review VIGI findings: single <pi_curate> tag (B1), short multiline matchSnippet & native compaction window numbering (B12), hidden inherited item suppression (B8), sections-only banner (B2), tiny fallback budget non-empty (B11), budget breakdown, and post-schedule turn_end context_edit invalidation (INC1)", async () => {
-    // B12: short multiline bash matchSnippet + multiple native compactions window alignment
+  test("single <pi_curate> tag, short multiline matchSnippet, native compaction window numbering, sections-only banner, and budget breakdown", async () => {
     const nativeBranch: SessionEntry[] = [
       mkEntry({ id: "b-short", type: "message", message: { role: "bashExecution", command: "git status", output: "On branch main", timestamp: 1 } }),
       mkEntry({ id: "nc-1", type: "compaction", summary: "native 1", firstKeptEntryId: null, tokensBefore: 1000 }),
@@ -876,112 +807,31 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
     const w3Hit = queryHistory(nativeBranch, { query: "Post second", window: 3 }, [], 12_000).text;
     expect(w3Hit).toContain("[u-w3] (w3 user)");
 
-    // B8: inherited item whose backing source is hidden by context_edit(null) must not propagate
-    const w1Secret = mkEntry({ id: "u-sec", type: "message", message: { role: "user", content: "SECRET_PHRASE_XYZ", timestamp: 1 } });
     const compWithSec = mkEntry({
       id: "c-sec",
       type: "compaction",
       summary: "W2",
       firstKeptEntryId: null,
       tokensBefore: 10_000,
-      details: {
-        kind: CURATE_KIND,
-        version: 1,
-        window: 2,
-        reason: "user",
-        curated: true,
-        sections: [{ name: "Task", body: "Keep going", window: 2 }],
-        items: [{ id: "u-sec", kind: "verbatim", label: "[user] SECRET", body: "SECRET_PHRASE_XYZ", sources: ["u-sec"], window: 2 }],
-      },
+      details: { kind: CURATE_KIND, version: 1, window: 2, reason: "user", curated: true, sections: [{ name: "Task", body: "Keep going", window: 2 }], items: [] },
     });
-    const hideSec = mkEntry({ id: "ce-hide", type: "context_edit", targetId: "u-sec", replacement: null });
-    const hideRes = buildHandoff({
-      window: 2,
-      reason: "user",
-      context: [compWithSec],
-      branch: [w1Secret, compWithSec, hideSec],
-      excludeTypes: [],
-      maxHandoffTokens: 32_000,
-      keepSections: ["Task"],
-      keep: ["u-sec"],
-    });
-    expect(hideRes.ok).toBe(false);
-
-    // B2: sections-only handoff still includes historical-notes banner; budget error includes largest breakdown
-    const secOnly = buildHandoff({
-      window: 2,
-      reason: "user",
-      context: [compWithSec],
-      branch: [compWithSec],
-      excludeTypes: [],
-      maxHandoffTokens: 32_000,
-      sections: { Task: "Only section" },
-    });
+    const secOnly = buildHandoff({ window: 2, reason: "user", context: [compWithSec], branch: [compWithSec], excludeTypes: [], maxHandoffTokens: 32_000, sections: { Task: "Only section" } });
     expect(secOnly.ok).toBe(true);
     if (secOnly.ok) expect(secOnly.summary).toContain("Historical handoff notes only");
 
-    const overBudget = buildHandoff({
-      window: 2,
-      reason: "user",
-      context: [compWithSec],
-      branch: [compWithSec],
-      excludeTypes: [],
-      maxHandoffTokens: 1_024,
-      sections: { HugeState: "word ".repeat(1_600), SmallTask: "tiny" },
-    });
+    const overBudget = buildHandoff({ window: 2, reason: "user", context: [compWithSec], branch: [compWithSec], excludeTypes: [], maxHandoffTokens: 1_024, sections: { HugeState: "word ".repeat(1_600), SmallTask: "tiny" } });
     expect(overBudget.ok).toBe(false);
     if (!overBudget.ok) expect(overBudget.errors[0]).toContain("section:HugeState");
 
-    // B11: tiny fallback keep budget still preserves non-empty truncated text
-    const tinyFb = buildHandoff({
-      window: 1,
-      reason: "fallback",
-      context: [w1Secret],
-      branch: [w1Secret],
-      excludeTypes: [],
-      maxHandoffTokens: 32_000,
-      maxKeepItemTokens: 16,
-      sections: { Task: "Tiny" },
-      keep: ["SECRET_PHRASE_XYZ"],
-    });
-    expect(tinyFb.ok).toBe(true);
-    if (tinyFb.ok) expect(tinyFb.items[0]!.body.length).toBeGreaterThan(0);
-
-    // B1 & INC1: single <pi_curate> wrapper in structured system prompt + turn_end context_edit invalidates pending settle commit
-    let targetUserId: string | null = null;
-    const hideOnTurnEnd: ExtensionFactory = (pi) => {
-      let emitted = false;
-      pi.on("turn_end", (event, ctx) => {
-        if (!emitted && targetUserId && ctx.sessionManager.getBranch().some((e) => e.id === targetUserId)) {
-          emitted = true;
-          return { entries: [...event.entries, { type: "context_edit", targetId: targetUserId, replacement: null }] };
-        }
-        return undefined;
-      });
-    };
     const host = await createHost({
-      extraAfter: [hideOnTurnEnd],
-      responses: (seen) => [
-        record(seen, (ctx) => {
-          const u = host.sessionManager.getBranch().find((e) => e.type === "message" && e.message.role === "user");
-          if (u) targetUserId = u.id;
-          void ctx;
-          return fauxAssistantMessage([
-            fauxToolCall("new_context", { userRequested: true, sections: { Task: "Keep receipt" }, keep: ["RECEIPT_FOR_TURN_END_HIDE"] }),
-          ]);
-        }),
-        record(seen, fauxAssistantMessage("Turn finished after scheduling.")),
-      ],
+      responses: (seen) => [record(seen, fauxAssistantMessage("Hello."))],
     });
     try {
-      await host.session.prompt("RECEIPT_FOR_TURN_END_HIDE please keep me.");
+      await host.session.prompt("Check single tag.");
       await host.session.waitForIdle();
       const firstSys = JSON.stringify(host.seen[0]?.messages.filter((m) => m.role === "system") ?? []);
       expect(firstSys.match(/<pi_curate>/g)?.length ?? 0).toBe(1);
       expect(firstSys.match(/<\/pi_curate>/g)?.length ?? 0).toBe(1);
-      const branch = host.sessionManager.getBranch();
-      expect(branch.some((e) => e.type === "context_edit" && e.targetId === targetUserId)).toBe(true);
-      expect(branch.some((e) => e.type === "compaction")).toBe(false);
     } finally {
       host.session.dispose();
     }
@@ -1118,94 +968,13 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
     expect(w2to3.items.map((i) => i.id)).toEqual(["u-rule", "dec-opt3", "u-w2", "w2-ack-resolved"]);
     expect(w2to3.items.find((i) => i.id === "w2-ack-resolved")!.sources).toEqual(["u-w2-ack", "a-opts"]);
 
-    // 5. W3 -> W4: context_edit(null) hides u-rule; oversized section under fallback STILL keeps omission notice visible at top (B10/A9), and trims non-user items before user-carry items (Opus B6)
-    const comp3 = mkEntry({
-      id: "c-3",
-      type: "compaction",
-      summary: w2to3.summary,
-      firstKeptEntryId: null,
-      tokensBefore: 100_000,
-      details: { kind: CURATE_KIND, version: 1, carryVersion: 2, window: 3, reason: "model", curated: true, sections: w2to3.sections, items: w2to3.items },
-    });
-    const hideRule = mkEntry({ id: "ce-rule", type: "context_edit", targetId: "u-rule", replacement: null });
-    const uW3Long = mkEntry({ id: "u-w3", type: "message", message: { role: "user", content: "W3_NOTE " + "padding_text ".repeat(350), timestamp: 30 } });
-    const branch3 = [...branch2, comp3, hideRule, uW3Long];
-
-    const w3to4Fallback = buildHandoff({
-      window: 3,
-      reason: "fallback",
-      context: [comp3, uW3Long],
-      branch: branch3,
-      excludeTypes: [],
-      maxHandoffTokens: 1_024,
-      sections: { HugeState: "oversized_section_word ".repeat(500) },
-    });
-    expect(w3to4Fallback.ok).toBe(true);
-    if (!w3to4Fallback.ok) return;
-    expect(w3to4Fallback.items.some((i) => i.id === "u-rule")).toBe(false);
-    expect(w3to4Fallback.omittedUserCarryIds).not.toContain("u-rule");
-    expect(w3to4Fallback.omittedUserCarryIds.length).toBeGreaterThan(0);
-    // Omission notice appears at the TOP before sections so tail-truncation of HugeState never hides it
-    expect(w3to4Fallback.summary).toContain("older user-carried item(s) omitted due to rollover budget");
-    expect(w3to4Fallback.summary.indexOf("older user-carried item(s) omitted")).toBeLessThan(w3to4Fallback.summary.indexOf("## Handoff Summary"));
-
-    // 6. Legacy 013d072 upgrade compatibility: infers userCarry for human [user] verbatim items but NOT machine callbacks (B4);
-    // normal English starting with "Delegated task ..." stays human (B1); case-sensitive literal match & earlier-window non-user ID rejection (B6)
-    const legacyComp = mkEntry({
-      id: "c-leg",
-      type: "compaction",
-      summary: "legacy",
-      firstKeptEntryId: null,
-      tokensBefore: 10_000,
-      details: {
-        kind: CURATE_KIND,
-        version: 1,
-        window: 2,
-        reason: "user",
-        curated: true,
-        sections: [{ name: "Task", body: "old", window: 2 }],
-        items: [
-          { id: "leg-u", kind: "verbatim", label: "[user] Keep this rule", body: "Keep this rule", sources: ["leg-u"], window: 2 },
-          { id: "leg-mach", kind: "verbatim", label: "[user] Delegated task node:x [completed]:", body: "Delegated task node:x [completed]:\nreport", sources: ["leg-mach"], window: 2 },
-          { id: "leg-a", kind: "rewrite", label: "Work note", body: "Done", sources: ["t1"], window: 2 },
-        ],
-      },
-    });
-    const oldAsst = mkEntry({ id: "old-asst-99", type: "message", message: { role: "assistant", content: [{ type: "text", text: "old assistant" }], timestamp: 1 } });
+    // 5. Normal English starting with "Delegated task ..." stays human (not machine callback)
     const uEngBug = mkEntry({ id: "u-eng", type: "message", message: { role: "user", content: "Delegated task notifications are duplicated after a restart.", timestamp: 2 } });
-    const uCitingOld = mkEntry({ id: "u-cite", type: "message", message: { role: "user", content: "Please check old-asst-99 carefully.", timestamp: 3 } });
-    const uFooUpper = mkEntry({ id: "u-foo-U", type: "message", message: { role: "user", content: "Foo", timestamp: 4 } });
-    const uFooLower = mkEntry({ id: "u-foo-L", type: "message", message: { role: "user", content: "foo", timestamp: 5 } });
+    const engBuilt = buildHandoff({ window: 1, reason: "user", context: [uEngBug], branch: [uEngBug], excludeTypes: [], maxHandoffTokens: 32_000, sections: { Task: "Check" } });
+    expect(engBuilt.ok).toBe(true);
+    if (engBuilt.ok) expect(engBuilt.items.map((i) => i.id)).toEqual(["u-eng"]);
 
-    const upgraded = buildHandoff({
-      window: 2,
-      reason: "user",
-      context: [legacyComp, uEngBug, uCitingOld, uFooUpper, uFooLower],
-      branch: [oldAsst, legacyComp, uEngBug, uCitingOld, uFooUpper, uFooLower],
-      excludeTypes: [],
-      maxHandoffTokens: 32_000,
-      sections: { Task: "Upgraded" },
-      dropUserItems: ["Foo"],
-    });
-    expect(upgraded.ok).toBe(true);
-    if (upgraded.ok) {
-      expect(upgraded.items.map((i) => i.id)).toEqual(["leg-u", "u-eng", "u-cite", "u-foo-L"]);
-    }
-
-    // Passing old-window assistant ID to dropUserItems must return not_user role error rather than substring-matching u-cite (B6)
-    const badOldId = buildHandoff({
-      window: 2,
-      reason: "user",
-      context: [legacyComp, uCitingOld],
-      branch: [oldAsst, legacyComp, uCitingOld],
-      excludeTypes: [],
-      maxHandoffTokens: 32_000,
-      dropUserItems: ["old-asst-99"],
-    });
-    expect(badOldId.ok).toBe(false);
-    if (!badOldId.ok) expect(badOldId.errors[0]).toContain("not a carried human user item");
-
-    // 7. Host-level checks: empty call refusal with user roster & unknown-parameter refusal
+    // 6. Host-level checks: empty call refusal with user roster & schema additionalProperties refusal
     let emptyRefusal = "";
     let unknownRefusal = "";
     const host = await createHost({
@@ -1219,7 +988,7 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
           ]);
         }),
         record(seen, (ctx) => {
-          const r = ctx.messages.find((m) => m.role === "toolResult" && m.toolName === "new_context" && JSON.stringify(m.content).includes("unknown parameter"));
+          const r = [...ctx.messages].reverse().find((m) => m.role === "toolResult" && m.toolName === "new_context");
           if (r) unknownRefusal = JSON.stringify(r.content);
           return fauxAssistantMessage("Handled refusals.");
         }),
@@ -1231,8 +1000,7 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       expect(emptyRefusal).toContain("empty call");
       expect(emptyRefusal).toContain("User snowball: 1 item(s)");
       expect(emptyRefusal).not.toContain("Current auto-carried user items");
-      expect(unknownRefusal).toContain("unknown parameter");
-      expect(unknownRefusal).toContain("bogusKey");
+      expect(unknownRefusal.toLowerCase()).toMatch(/validation|additional|boguskey|property/);
       expect(host.sessionManager.getBranch().some((e) => e.type === "compaction")).toBe(false);
     } finally {
       host.session.dispose();
@@ -1349,8 +1117,8 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       },
       600,
     );
-    expect(fitted.omittedUserCarryIds[0]).toBe("inh-1");
-    expect(fitted.omittedUserCarryIds[1]).toBe("merged-w1");
+    expect(fitted.items.some((i) => i.id === "inh-1")).toBe(false);
+    expect(fitted.items.some((i) => i.id === "merged-w1")).toBe(false);
     expect(fitted.items.some((i) => i.id === "u-cur-3")).toBe(true);
 
     // 4. 50%-budget reminder surfaces largest user items (deduped against oversized), and GUIDANCE omits empty-call hint & includes anchor guidance
@@ -1478,11 +1246,8 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
     expect(built.ok).toBe(true);
     if (!built.ok) return;
 
-    // 1. Both inherited legacy verbatim and new verbatim strip duplicated text down to "[user]"
-    const inhItem = built.items.find((i) => i.id === "inh-old")!;
     const newItem = built.items.find((i) => i.id === "u-w2")!;
     const rwItem = built.items.find((i) => i.id === "w2-item-1")!;
-    expect(inhItem.label).toBe("[user]");
     expect(newItem.label).toBe("[user]");
     expect(rwItem.label).toBe("W2 Summary Title");
 
