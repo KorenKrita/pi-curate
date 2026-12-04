@@ -72,6 +72,10 @@ export interface OutlineDraft {
   items: OutlineEntry[];
   byId: Map<string, OutlineEntry>;
   pages: OutlineRow[][];
+  /** Effective per-page token cap locked when this draft was built (may be dynamically capped below config). */
+  maxOutlineTokens: number;
+  /** Number of older entries omitted when forced maintenance had to fit a single page under tight budget. */
+  maintenanceOmittedCount?: number;
   consumed: boolean;
   reason: RolloverReason;
   calibrationFactor: number;
@@ -432,6 +436,7 @@ interface OutlineRenderMeta {
   totalCount: number;
   calibrationFactor: number;
   calibrated: boolean;
+  maintenanceOmittedCount?: number;
 }
 
 function renderOutlinePageRows(
@@ -440,9 +445,11 @@ function renderOutlinePageRows(
   totalPages: number,
   rows: readonly OutlineRow[],
   config: CurateConfig,
+  maxOutlineTokens: number,
   enforceBudget: boolean,
 ): string {
-  const compact = config.maxOutlineTokens < 900;
+  const effectiveMaxOutlineTokens = Math.max(512, maxOutlineTokens);
+  const compact = effectiveMaxOutlineTokens < 900;
   const secRows = rows.filter((r): r is Extract<OutlineRow, { kind: "inherited_section" }> => r.kind === "inherited_section");
   const inhItems = rows.filter(
     (r): r is Extract<OutlineRow, { kind: "entry" }> => r.kind === "entry" && r.entry.section === "inherited_item",
@@ -464,18 +471,38 @@ function renderOutlinePageRows(
         `To submit draft "${meta.draftId}", call new_context in a standalone call (or standalone codemode cell) with draftId and keepSections/sections/keep/items.`,
       ];
 
-  if (totalPages > 1) {
-    if (meta.origin === "maintenance" || meta.origin === "idle_tidy") {
+  const omitted = meta.maintenanceOmittedCount ?? 0;
+  if (omitted > 0) {
+    const scopeLabel =
+      curItems.length > 0 && (secRows.length > 0 || inhItems.length > 0)
+        ? "inherited + latest current"
+        : curItems.length > 0
+          ? "latest current"
+          : "partial inherited";
+    lines.push(
+      compact
+        ? `Showing ${rows.length}/${meta.totalCount} (${scopeLabel}; ${omitted} omitted). Do not paginate; cite only IDs below.`
+        : `Budget cap: showing ${rows.length}/${meta.totalCount} items (${scopeLabel}; ${omitted} entries omitted to fit forced maintenance headroom). Do not paginate; cite only IDs shown on this page.`,
+    );
+  } else if (totalPages > 1) {
+    if (meta.origin === "maintenance") {
       lines.push(
         compact
           ? `Pagination: ${totalPages} pages. Do not paginate; cite only IDs on this page.`
-          : `Pagination: ${meta.totalCount} items across ${totalPages} pages. Do not paginate during ${meta.origin === "maintenance" ? "forced maintenance" : "idle tidy"}; cite only IDs shown on this page.`,
+          : `Pagination: ${meta.totalCount} items across ${totalPages} pages. Do not paginate during forced maintenance; cite only IDs shown on this page.`,
+      );
+    } else if (clamped >= totalPages) {
+      const earlierRange = totalPages === 2 ? "page 1" : `pages 1–${totalPages - 1}`;
+      lines.push(
+        compact
+          ? `Pagination: latest page (${clamped}/${totalPages}); earlier on ${earlierRange}.`
+          : `Pagination: viewing latest page (${clamped}/${totalPages}, oldest-first); earlier entries are on ${earlierRange} if you need an earlier ID.`,
       );
     } else if (compact) {
       lines.push(
-        `Pagination: ${totalPages} pages (oldest-first; latest on page ${totalPages}). Open via new_context({ draftId: "${meta.draftId}", page: ${totalPages} }).`,
+        `Pagination: page ${clamped}/${totalPages} (oldest-first; latest on page ${totalPages}). Open via new_context({ draftId: "${meta.draftId}", page: ${totalPages} }).`,
       );
-    } else {
+    } else if (clamped === 1) {
       const middleHint =
         totalPages === 3
           ? " Page 2 holds older entries—open it only if you need an ID from it."
@@ -484,6 +511,10 @@ function renderOutlinePageRows(
             : "";
       lines.push(
         `Pagination: ${meta.totalCount} items across ${totalPages} pages (oldest-first: inherited material and older entries start on page 1; latest work is on page ${totalPages}).${middleHint} Inspect page ${totalPages} via new_context({ draftId: "${meta.draftId}", page: ${totalPages} }) before submitting.`,
+      );
+    } else {
+      lines.push(
+        `Pagination: viewing page ${clamped}/${totalPages} (oldest-first; latest work is on page ${totalPages}). Inspect page ${totalPages} via new_context({ draftId: "${meta.draftId}", page: ${totalPages} }) before submitting.`,
       );
     }
   }
@@ -511,8 +542,8 @@ function renderOutlinePageRows(
     ? "### Zone 1 — Inherited sections"
     : "### Zone 1 — Inherited Handoff Summary sections (pass bare names like \"Task\" in keepSections or rewrite in sections; unlisted sections are dropped)";
   const inhHeading = compact
-    ? "### Zone 2 — Inherited evidence"
-    : "### Zone 2 — Inherited Curated Evidence items (carry with keep or cite in items[].sources; unlisted items are dropped)";
+    ? "### Zone 2 — Inherited evidence (keep if still constraining current work; drop or merge superseded)"
+    : "### Zone 2 — Inherited Curated Evidence items (carry with keep or cite in items[].sources; unlisted items are dropped — keep only if it still constrains current work or needs later verification; omit or merge superseded summaries, citing old IDs as sources)";
   const curHeading = compact ? "### Current window entries" : "### Current window entries leaving the window";
 
   const zoneHeadingTokens =
@@ -520,7 +551,7 @@ function renderOutlinePageRows(
     (inhItems.length > 0 ? estimateTextTokens(inhHeading) + 2 : 0) +
     (curItems.length > 0 ? estimateTextTokens(curHeading) + 2 : 0);
   const headerTokens = estimateTextTokens(lines.join("\n")) + zoneHeadingTokens + 4;
-  const maxSingleRowTokens = enforceBudget ? Math.max(16, config.maxOutlineTokens - headerTokens) : undefined;
+  const maxSingleRowTokens = enforceBudget ? Math.max(16, effectiveMaxOutlineTokens - headerTokens) : undefined;
 
   if (secRows.length > 0) {
     lines.push("", secHeading);
@@ -538,12 +569,91 @@ function renderOutlinePageRows(
     lines.push("", "(No items on this page.)");
   }
   const rendered = lines.join("\n");
-  if (!enforceBudget || estimateTextTokens(rendered) <= config.maxOutlineTokens) return rendered;
-  return truncateToTokenBudget(rendered, config.maxOutlineTokens, "…");
+  if (!enforceBudget || estimateTextTokens(rendered) <= effectiveMaxOutlineTokens) return rendered;
+  return truncateToTokenBudget(rendered, effectiveMaxOutlineTokens, "…");
 }
 
-function paginateRows(rows: readonly OutlineRow[], meta: OutlineRenderMeta, config: CurateConfig): OutlineRow[][] {
+function fitsSinglePage(
+  rows: readonly OutlineRow[],
+  meta: OutlineRenderMeta,
+  config: CurateConfig,
+  maxOutlineTokens: number,
+): boolean {
+  const probe = renderOutlinePageRows(meta, 1, 1, rows, config, maxOutlineTokens, false);
+  return estimateTextTokens(probe) <= maxOutlineTokens;
+}
+
+function buildMaintenanceSinglePage(
+  rows: readonly OutlineRow[],
+  meta: OutlineRenderMeta,
+  config: CurateConfig,
+  maxOutlineTokens: number,
+): { rows: OutlineRow[]; omittedCount: number } {
+  if (rows.length === 0) return { rows: [], omittedCount: 0 };
+  if (fitsSinglePage(rows, meta, config, maxOutlineTokens)) {
+    return { rows: [...rows], omittedCount: 0 };
+  }
+
+  // Maintenance has a 2-attempt hard limit and cannot paginate: pack inherited items first,
+  // then as many of the latest current-window entries as fit (rendered in chronological order).
+  const inheritedRows = rows.filter((r) => r.kind === "inherited_section" || r.entry.section === "inherited_item");
+  const currentRows = rows.filter((r) => r.kind === "entry" && r.entry.section === "current");
+
+  const fitsWithNotice = (candidate: readonly OutlineRow[]): boolean => {
+    const omittedCount = Math.max(1, rows.length - candidate.length);
+    return fitsSinglePage(candidate, { ...meta, maintenanceOmittedCount: omittedCount }, config, maxOutlineTokens);
+  };
+
+  // Find largest prefix of inheritedRows that fits (binary search, O(log n))
+  let keptInherited: OutlineRow[] = [];
+  if (inheritedRows.length > 0) {
+    if (fitsWithNotice(inheritedRows)) {
+      keptInherited = inheritedRows;
+    } else {
+      let lo = 0;
+      let hi = inheritedRows.length;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (fitsWithNotice(inheritedRows.slice(0, mid))) lo = mid;
+        else hi = mid - 1;
+      }
+      keptInherited = inheritedRows.slice(0, lo);
+    }
+  }
+
+  // Binary-search largest suffix of latest currentRows that fits in any remaining budget (even if inherited only partially fit)
+  let keptCurrent: OutlineRow[] = [];
+  if (currentRows.length > 0) {
+    let lo = 0;
+    let hi = currentRows.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      const candidate = [...keptInherited, ...currentRows.slice(currentRows.length - mid)];
+      if (fitsWithNotice(candidate)) lo = mid;
+      else hi = mid - 1;
+    }
+    keptCurrent = currentRows.slice(currentRows.length - lo);
+  }
+
+  let selected = [...keptInherited, ...keptCurrent];
+  // Never return an empty page when rows exist: keep the newest current entry (or first inherited) and let enforceBudget trim it.
+  if (selected.length === 0) {
+    selected = [currentRows[currentRows.length - 1] ?? inheritedRows[0]!];
+  }
+  return { rows: selected, omittedCount: Math.max(0, rows.length - selected.length) };
+}
+
+function paginateRows(
+  rows: readonly OutlineRow[],
+  meta: OutlineRenderMeta,
+  config: CurateConfig,
+  maxOutlineTokens: number,
+): OutlineRow[][] {
   if (rows.length === 0) return [[]];
+  // Fast path: render once as a 1/1 page first (avoids O(n^2) probing on the common single-page case).
+  if (fitsSinglePage(rows, meta, config, maxOutlineTokens)) {
+    return [[...rows]];
+  }
   const pages: OutlineRow[][] = [];
   // Conservative placeholder page count so actual rendered page numbers are always <= this token width.
   const estTotalPages = Math.max(99, rows.length);
@@ -555,8 +665,10 @@ function paginateRows(rows: readonly OutlineRow[], meta: OutlineRenderMeta, conf
       continue;
     }
     const candidate = [...current, row];
-    const probe = renderOutlinePageRows(meta, estTotalPages, estTotalPages, candidate, config, false);
-    if (estimateTextTokens(probe) > config.maxOutlineTokens) {
+    // Probe with page 1 header for the first page (longest pagination hint) and middle-page header for subsequent pages so render never clips tail rows.
+    const probePage = pages.length === 0 ? 1 : 2;
+    const probe = renderOutlinePageRows(meta, probePage, estTotalPages, candidate, config, maxOutlineTokens, false);
+    if (estimateTextTokens(probe) > maxOutlineTokens) {
       pages.push(current);
       current = [row];
     } else {
@@ -575,6 +687,8 @@ export function buildOutlineDraft(params: {
   context: readonly SessionEntry[];
   snapshotCutoffId: string | null;
   config: CurateConfig;
+  /** Optional dynamically capped outline token budget for this draft (defaults to config.maxOutlineTokens). */
+  maxOutlineTokens?: number;
   reason: RolloverReason;
   calibrationFactor?: number;
   calibrated?: boolean;
@@ -602,22 +716,32 @@ export function buildOutlineDraft(params: {
   for (const it of items) byId.set(it.id, it);
 
   const draftId = `d-${randomBytes(4).toString("hex")}`;
+  const rawCap = params.maxOutlineTokens;
+  const effectiveMaxOutlineTokens =
+    rawCap !== undefined && Number.isFinite(rawCap)
+      ? Math.max(512, Math.floor(rawCap))
+      : Math.max(512, Math.floor(params.config.maxOutlineTokens));
   const rows: OutlineRow[] = [
     ...inheritedSections.map((section): OutlineRow => ({ kind: "inherited_section", section })),
     ...items.map((entry): OutlineRow => ({ kind: "entry", entry })),
   ];
-  const pages = paginateRows(
-    rows,
-    {
-      draftId,
-      origin: params.origin,
-      window: params.window,
-      totalCount: inheritedSections.length + items.length,
-      calibrationFactor: factor,
-      calibrated: Boolean(params.calibrated),
-    },
-    params.config,
-  );
+  const renderMeta: OutlineRenderMeta = {
+    draftId,
+    origin: params.origin,
+    window: params.window,
+    totalCount: inheritedSections.length + items.length,
+    calibrationFactor: factor,
+    calibrated: Boolean(params.calibrated),
+  };
+  let pages: OutlineRow[][];
+  let maintenanceOmittedCount: number | undefined;
+  if (params.origin === "maintenance") {
+    const packed = buildMaintenanceSinglePage(rows, renderMeta, params.config, effectiveMaxOutlineTokens);
+    pages = [packed.rows];
+    if (packed.omittedCount > 0) maintenanceOmittedCount = packed.omittedCount;
+  } else {
+    pages = paginateRows(rows, renderMeta, params.config, effectiveMaxOutlineTokens);
+  }
   const lastComp = latestCompactionEntry(params.context);
 
   return {
@@ -633,6 +757,8 @@ export function buildOutlineDraft(params: {
     items,
     byId,
     pages,
+    maxOutlineTokens: effectiveMaxOutlineTokens,
+    ...(maintenanceOmittedCount !== undefined ? { maintenanceOmittedCount } : {}),
     consumed: false,
     reason: params.reason,
     calibrationFactor: factor,
@@ -653,11 +779,13 @@ export function renderOutlinePage(draft: OutlineDraft, pageNum: number, config: 
       totalCount: draft.inheritedSections.length + draft.items.length,
       calibrationFactor: draft.calibrationFactor,
       calibrated: draft.calibrated,
+      maintenanceOmittedCount: draft.maintenanceOmittedCount,
     },
     clamped,
     totalPages,
     rows,
     config,
+    draft.maxOutlineTokens,
     true,
   );
 }

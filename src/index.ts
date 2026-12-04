@@ -49,6 +49,7 @@ import {
   maintenanceRequestText,
   MAX_MAINTENANCE_ATTEMPTS,
   reminderText,
+  resolveOutlineBudgetTokens,
   resolveThresholds,
   zoneFor,
   type MaintenanceState,
@@ -291,8 +292,14 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
       };
     }
 
-    function thresholdsOf(ctx: ExtensionContext): Thresholds {
-      const physical = ctx.model?.contextWindow ?? 0;
+    function physicalWindowOf(ctx: ExtensionContext, usage?: { contextWindow?: number } | null): number {
+      const uw = usage?.contextWindow;
+      if (typeof uw === "number" && Number.isFinite(uw) && uw > 0) return uw;
+      return ctx.model?.contextWindow ?? 0;
+    }
+
+    function thresholdsOf(ctx: ExtensionContext, usage?: { contextWindow?: number } | null): Thresholds {
+      const physical = physicalWindowOf(ctx, usage);
       const { reserveTokens } = compactionSettings(ctx);
       return resolveThresholds({
         physicalWindow: physical,
@@ -591,6 +598,15 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         };
       }
 
+      const usage = ctx.getContextUsage();
+      const { reserveTokens } = compactionSettings(ctx);
+      const effectiveMaxOutlineTokens = resolveOutlineBudgetTokens({
+        configuredMaxOutlineTokens: config.maxOutlineTokens,
+        physicalWindow: physicalWindowOf(ctx, usage),
+        currentUsageTokens: usage?.tokens ?? null,
+        reserveTokens,
+      });
+
       const draft = buildOutlineDraft({
         origin,
         sessionId: sessionIdOf(ctx),
@@ -599,6 +615,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         context,
         snapshotCutoffId: cutoffId,
         config,
+        maxOutlineTokens: effectiveMaxOutlineTokens,
         reason,
         calibrationFactor: cal.factor,
         calibrated: cal.calibrated,
@@ -1017,7 +1034,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
         const win = currentWindow(branch);
         const inherited = readInheritedState(latestCompactionEntry(context));
         const usage = ctx.getContextUsage();
-        const t = thresholdsOf(ctx);
+        const t = thresholdsOf(ctx, usage);
         const lines: string[] = [
           `pi-curate · window #${win} · usage=${usage?.tokens ?? "?"} tokens · reminder@${t.reminderTokens} · fallback@${t.fallbackTokens} · activeDrafts=${drafts.size}`,
         ];
@@ -1245,7 +1262,7 @@ export function createPiCurateExtension(optionsOrConfig?: CreatePiCurateOptions 
 
       // 3. Pressure watch
       const usage = ctx.getContextUsage();
-      const zone = zoneFor(usage?.tokens ?? null, thresholdsOf(ctx));
+      const zone = zoneFor(usage?.tokens ?? null, thresholdsOf(ctx, usage));
       if (zone === "normal") return undefined;
 
       if (zone === "fallback") {

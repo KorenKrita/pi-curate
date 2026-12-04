@@ -44,7 +44,7 @@ export const DEFAULT_CONFIG: CurateConfig = {
   maxSections: 8,
   maxKeepItemTokens: 6_000,
   maxRewriteItemTokens: 3_000,
-  maxOutlineTokens: 4_000,
+  maxOutlineTokens: 16_000,
   reminderThresholdTokens: 480_000,
   fallbackThresholdTokens: 840_000,
   minReclaimTokens: 120_000,

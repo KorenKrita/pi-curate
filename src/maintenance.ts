@@ -23,7 +23,7 @@ export function resolveThresholds(params: {
 
   // Cap unusable reserveTokens on small-window models (e.g. 8K model with 16K global default reserve)
   // so forced maintenance never silently disables itself (fixes B8).
-  const effectiveReserve = Math.min(reserveTokens, Math.floor(physicalWindow * 0.25));
+  const effectiveReserve = effectiveReserveTokens(physicalWindow, reserveTokens);
   const minSafetyBuffer = Math.min(8_000, Math.floor(physicalWindow * 0.1));
   const physicalFallbackCap = Math.max(1, physicalWindow - effectiveReserve - minSafetyBuffer);
   const fallbackTokens = Math.min(fallbackThresholdTokens, physicalFallbackCap);
@@ -33,6 +33,45 @@ export function resolveThresholds(params: {
   const reminderTokens = Math.min(reminderThresholdTokens, maxReminder);
 
   return { reminderTokens, fallbackTokens };
+}
+
+export const MIN_OUTLINE_TOKENS = 512;
+
+export function effectiveReserveTokens(physicalWindow: number, reserveTokens: number): number {
+  if (!Number.isFinite(physicalWindow) || physicalWindow <= 0) return 0;
+  const safeReserve = Number.isFinite(reserveTokens) ? Math.max(0, reserveTokens) : 0;
+  return Math.min(safeReserve, Math.floor(physicalWindow * 0.25));
+}
+
+/**
+ * Cap outline budget by actual remaining deterministic headroom after effective reply reserve
+ * so large single-page outlines never crowd out small-window models or forced maintenance replies.
+ */
+export function resolveOutlineBudgetTokens(params: {
+  configuredMaxOutlineTokens: number;
+  physicalWindow: number;
+  currentUsageTokens: number | null;
+  reserveTokens: number;
+}): number {
+  const configured =
+    Number.isFinite(params.configuredMaxOutlineTokens)
+      ? Math.max(MIN_OUTLINE_TOKENS, Math.floor(params.configuredMaxOutlineTokens))
+      : MIN_OUTLINE_TOKENS;
+  if (
+    !Number.isFinite(params.physicalWindow) ||
+    params.physicalWindow <= 0 ||
+    params.currentUsageTokens === null ||
+    !Number.isFinite(params.currentUsageTokens) ||
+    params.currentUsageTokens < 0
+  ) {
+    return configured;
+  }
+  const effectiveReserve = effectiveReserveTokens(params.physicalWindow, params.reserveTokens);
+  const remaining = params.physicalWindow - params.currentUsageTokens - effectiveReserve;
+  if (remaining <= MIN_OUTLINE_TOKENS) return MIN_OUTLINE_TOKENS;
+  // Keep a small cushion for notice framing / tool wrapper without double-counting fallback's 8K safety buffer.
+  const framingCushion = Math.min(1_024, Math.floor(remaining * 0.2));
+  return Math.min(configured, Math.max(MIN_OUTLINE_TOKENS, remaining - framingCushion));
 }
 
 export function zoneFor(tokens: number | null, t: Thresholds): PressureZone {

@@ -33,7 +33,7 @@ Optional `~/.pi/agent/pi-curate.json`:
   "maxSectionTokens": 3000,
   "maxKeepItemTokens": 6000,
   "maxRewriteItemTokens": 3000,
-  "maxOutlineTokens": 4000,
+  "maxOutlineTokens": 16000,
   "reminderThresholdTokens": 480000,
   "fallbackThresholdTokens": 840000,
   "minReclaimTokens": 120000,
