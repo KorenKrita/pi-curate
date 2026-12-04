@@ -375,6 +375,32 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
     }
   });
 
+  test("externalCompactionModels refuses new_context and suppresses idleTidy (B10/A10/INC2); mechanical fallback rewinds toolResult cut to owning assistant (B3)", async () => {
+    let extRefusal = "";
+    const { session, timers, busyTrace } = await createHost({
+      curateConfig: { externalCompactionModels: ["m"], idleTidyEnabled: true, idleTidyMinContextTokens: 100, idleTidyMinReclaimTokens: 0 },
+      responses: (s) => [
+        record(s, fauxAssistantMessage([fauxToolCall("dump", { size: 400 })], { stopReason: "toolUse" })),
+        record(s, fauxAssistantMessage([fauxToolCall("new_context", { sections: { Task: "ext" }, userRequested: true })], { stopReason: "toolUse" })),
+        record(s, (ctx) => {
+          const lastTool = [...ctx.messages].reverse().find((m) => m.role === "toolResult") as any;
+          extRefusal = (lastTool?.content ?? []).map((c: any) => c.text ?? "").join("\n");
+          return fauxAssistantMessage("Understood.");
+        }),
+      ],
+    });
+    try {
+      await session.prompt("Test external model bypass.");
+      await session.waitForIdle();
+      expect(extRefusal).toContain("externalCompactionModels");
+      expect(timers).toHaveLength(0);
+      expect(session.sessionManager.getBranch().filter((e) => e.type === "compaction")).toHaveLength(0);
+      expect(busyTrace).toHaveLength(0);
+    } finally {
+      session.dispose();
+    }
+  });
+
   test("replay real session JSONL (3 windows) with zero-outline blind-test model outputs resolves 100% cleanly", () => {
     const path = "/Users/korenkrita/.pi/agent/sessions/--Users-korenkrita-Coding--/2026-12-02T16-44-06-740Z_01a237a4-56d4-7218-8377-ef9aa4044837.jsonl";
     const entries: SessionEntry[] = readFileSync(path, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));

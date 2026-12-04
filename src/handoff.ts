@@ -73,6 +73,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): CurateConfig {
       target[key] = v.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
     }
   }
+  if (cfg.maxHandoffTokens < 1_024) cfg.maxHandoffTokens = DEFAULT_CONFIG.maxHandoffTokens;
   if (cfg.idleTidyAfterMinutes < 1 || cfg.idleTidyAfterMinutes * 60_000 > 2_147_483_647) cfg.idleTidyAfterMinutes = 25;
   return cfg;
 }

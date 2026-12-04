@@ -176,7 +176,8 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
       maintAttempt = 0;
       idleActive = false;
       if (isExternal(ctx) || event.entries.some((e) => e.type === "compaction")) { setBusy(); return undefined; }
-      if (onlyFallback ? event.outcome !== "completed" : event.outcome === "aborted" && p.reason !== "user") { setBusy(); return undefined; }
+      const aborted = Boolean(ctx.signal?.aborted) || event.outcome === "aborted";
+      if (onlyFallback ? (aborted || event.outcome !== "completed") : (aborted && p.reason !== "user")) { setBusy(); return undefined; }
       pendingCommit = true;
       setBusy();
       return { entries: mergeBoundary(event.entries, makeBoundary(p.window, p.reason, true, p.sections, p.items, resolveCutId(ctx, p.leafId), wasTidy)), continue: true };
@@ -188,6 +189,10 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
       description: "Single-step structured context rollover. Pass keepSections/sections and verbatim-anchor keep/rewrites to schedule a zero-tail fresh window.",
       parameters: NEW_CTX_PARAMS,
       async execute(_id, params, _signal, _onUpdate, ctx) {
+        if (isExternal(ctx)) {
+          const msg = `new_context refused: model "${ctx.model?.id}" is managed by externalCompactionModels.`;
+          return { content: [{ type: "text", text: msg }], details: { status: "refused", reason: msg } };
+        }
         const branch = ctx.sessionManager.getBranch();
         const win = windowOf(branch);
         const u = ctx.getContextUsage();
@@ -283,7 +288,12 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
         let cutId: string | null = null;
         for (let i = context.length - 1; i >= 1; i--) {
           acc += estimateTokens(JSON.stringify(context[i]));
-          if (acc >= effKeepRecent) { cutId = context[i]!.id; break; }
+          if (acc >= effKeepRecent) {
+            const candidate = context[i]!;
+            const owner = findToolOwner(context, candidate);
+            cutId = owner && context.indexOf(owner) >= 1 ? owner.id : candidate.id;
+            break;
+          }
         }
         if (!cutId) { setBusy(); return undefined; }
         maintExhaustedWin = win;
@@ -305,10 +315,10 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
 
     pi.on("agent_end", (_event, ctx) => {
       cancelIdle();
-      if (!cfg.idleTidyEnabled || !idleEligible || idleActive || maintAttempt > 0 || scheduled || pendingCommit) return;
+      if (!cfg.idleTidyEnabled || !idleEligible || idleActive || maintAttempt > 0 || scheduled || pendingCommit || isExternal(ctx)) return;
       cancelIdleTimer = scheduleIdle(() => {
         cancelIdleTimer = null;
-        if (scheduled || pendingCommit || idleActive || maintAttempt > 0) return;
+        if (scheduled || pendingCommit || idleActive || maintAttempt > 0 || isExternal(ctx)) return;
         const u = ctx.getContextUsage();
         if (!u?.tokens || u.tokens < cfg.idleTidyMinContextTokens || u.tokens - 2_000 < cfg.idleTidyMinReclaimTokens) return;
         idleEligible = false;
