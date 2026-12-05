@@ -2,7 +2,7 @@ import { findCutPoint, type ExtensionAPI, type ExtensionContext, type SessionBou
 import { Type } from "typebox";
 import {
   buildHandoff, buildUserRoster, CURATE_KIND, estimateTokens, findToolOwner,
-  fitItemsAndRender, isCodemodeCurateResult, isCurateDetails, isExcludedCustom,
+  collectContextEdits, fitItemsAndRender, isCodemodeCurateResult, isCurateDetails, isExcludedCustom,
   isHumanUserEntry, loadConfig, makeVerbatimItem, queryHistory, readCompactionSettings,
   resolveThresholds, windowOfBranch, type CurateConfig, type CuratedItem,
   type CurateDetails, type HandoffSection, type RolloverReason,
@@ -76,7 +76,7 @@ const defaultSchedule: ScheduleIdle = (cb, ms) => {
 };
 
 interface CurateState {
-  scheduled: { window: number; reason: RolloverReason; leafId: string | null; sections: HandoffSection[]; items: CuratedItem[] } | null;
+  scheduled: { window: number; reason: RolloverReason; leafId: string | null; sections: HandoffSection[]; items: CuratedItem[]; omittedUserIds?: string[] } | null;
   pendingCommit: boolean; maintAttempt: number; maintExhaustedWin: number | null;
   remindedWin: number | null; cancelIdleTimer: (() => void) | null;
   idleEligible: boolean; idleActive: boolean; idleReqId: number; lastBusy: boolean;
@@ -112,7 +112,7 @@ function queryVars(pi: ExtensionAPI): string | null {
 }
 
 function buildPreflightBlock(branch: readonly SessionEntry[], cfg: CurateConfig): string {
-  const roster = buildUserRoster(contextSlice(branch), cfg.maxKeepItemTokens);
+  const roster = buildUserRoster(contextSlice(branch), cfg.maxKeepItemTokens, branch);
   const notes = [`User snowball: ${roster.count} item(s) (~${roster.totalTokens}t / ${cfg.maxHandoffTokens}t budget).`];
   const shown = new Set<string>();
   if (roster.oversized.length > 0) {
@@ -148,9 +148,10 @@ function resolveCutId(ctx: ExtensionContext, leafId: string | null, excludeTypes
 function buildBoundary(
   pi: ExtensionAPI, cfg: CurateConfig, win: number, reason: RolloverReason, curated: boolean,
   sections: HandoffSection[], items: CuratedItem[], firstKeptEntryId: string | null, isTidy: boolean,
+  omittedUserIds?: readonly string[],
 ): SessionBoundaryDraft[] {
   const nextWin = win + 1;
-  const fitted = fitItemsAndRender({ window: nextWin, previousWindow: win, reason, curated, sections, items, codemodeVarsLine: queryVars(pi) }, cfg.maxHandoffTokens);
+  const fitted = fitItemsAndRender({ window: nextWin, previousWindow: win, reason, curated, sections, items, omittedUserIds, codemodeVarsLine: queryVars(pi) }, cfg.maxHandoffTokens);
   const details: CurateDetails = { kind: CURATE_KIND, version: 1, window: nextWin, reason, curated, sections, items: fitted.items };
   return [
     { type: "compaction", summary: fitted.summary, firstKeptEntryId, details },
@@ -222,7 +223,7 @@ function makeHelpers(pi: ExtensionAPI, cfg: CurateConfig, st: CurateState) {
     }
     st.pendingCommit = true;
     setBusy();
-    const boundary = buildBoundary(pi, cfg, p.window, p.reason, true, p.sections, p.items, resolveCutId(ctx, p.leafId, cfg.excludeCustomTypes), wasTidy);
+    const boundary = buildBoundary(pi, cfg, p.window, p.reason, true, p.sections, p.items, resolveCutId(ctx, p.leafId, cfg.excludeCustomTypes), wasTidy, p.omittedUserIds);
     return { entries: mergeBoundary(event.entries, boundary, cfg.excludeCustomTypes), continue: true };
   };
   return { setBusy, cancelIdle, resetWindow, resetSession, isExternal, physWindow, commitScheduled };
@@ -253,7 +254,7 @@ function registerTools(pi: ExtensionAPI, cfg: CurateConfig, st: CurateState, h: 
         keep: params.keep, rewrites: params.rewrites, replaceUserItems: params.replaceUserItems, dropUserItems: params.dropUserItems,
       });
       if (!built.ok) return refuse(`new_context refused (nothing was scheduled; resubmit full call):\n- ${built.errors.join("\n- ")}`);
-      st.scheduled = { window: win, reason, leafId: ctx.sessionManager.getLeafId(), sections: built.sections, items: built.items };
+      st.scheduled = { window: win, reason, leafId: ctx.sessionManager.getLeafId(), sections: built.sections, items: built.items, omittedUserIds: built.omittedUserIds };
       h.setBusy();
       const userCarryCount = built.items.filter((it) => it.userCarry).length;
       return {
@@ -322,12 +323,13 @@ function handleTurnEnd(
       h.setBusy();
       return undefined;
     }
-    const fallbackItems: CuratedItem[] = (last?.items ?? []).filter((it) => it.userCarry);
+    const edits = collectContextEdits(branch);
+    const fallbackItems: CuratedItem[] = (last?.items ?? []).filter((it) => it.userCarry && !it.sources.some((sid) => edits.get(sid) === null));
     const seen = new Set(fallbackItems.map((it) => it.id));
     const fbCap = cfg.maxKeepItemTokens > 0 ? cfg.maxKeepItemTokens : 6_000;
     for (let i = start; i < cutIdx; i++) {
       const e = context[i]!;
-      if (isHumanUserEntry(e) && !seen.has(e.id)) {
+      if (edits.get(e.id) !== null && isHumanUserEntry(e) && !seen.has(e.id)) {
         seen.add(e.id);
         fallbackItems.push(makeVerbatimItem(e, win, fbCap, "\n… (truncated under mechanical fallback; use history({ id }) for full text)"));
       }

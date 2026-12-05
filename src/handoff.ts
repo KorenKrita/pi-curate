@@ -119,7 +119,57 @@ export function resolveThresholds(physicalWindow: number, reserveTokens: number,
   return { reminder: Math.min(cfg.reminderThresholdTokens, Math.max(0, fallback - 24_000)), fallback };
 }
 
-export function extractText(content: unknown, opts?: { excludeCurateCalls?: boolean; maxToolArgs?: number }): string {
+type TextOpts = {
+  excludeCurateCalls?: boolean;
+  pureCodemodeCallIds?: ReadonlySet<string>;
+  resolvedCodemodeCallIds?: ReadonlySet<string>;
+  maxToolArgs?: number;
+};
+
+function isPureCodemodeCurateArgs(args: unknown): boolean {
+  const code = args && typeof args === "object" && typeof (args as { code?: unknown }).code === "string" ? (args as { code: string }).code.trim() : "";
+  return /\b(?:new_context|history)\s*\(/.test(code) && !/\b(?:read|edit|write|modify|trash|grep|find|ffind|mcp|ask|advisor)\b|\$\s*[(`]/.test(code);
+}
+
+function collectCodemodeCallSets(entries: readonly SessionEntry[]) {
+  const pureCodemodeCallIds = new Set<string>();
+  const resolvedCodemodeCallIds = new Set<string>();
+  for (const e of entries) {
+    if (e.type !== "message" || e.message.role !== "toolResult" || e.message.toolName !== "codemode") continue;
+    const cid = (e.message as { toolCallId?: string }).toolCallId;
+    if (!cid) continue;
+    resolvedCodemodeCallIds.add(cid);
+    if (isCodemodeCurateResult(e)) pureCodemodeCallIds.add(cid);
+  }
+  return { pureCodemodeCallIds, resolvedCodemodeCallIds };
+}
+
+export function collectContextEdits(entries: readonly SessionEntry[]) {
+  const edits = new Map<string, { content?: unknown } | null>();
+  for (const e of entries) {
+    if (e.type === "context_edit") {
+      const ce = e as unknown as { targetId?: string; replacement?: { content?: unknown } | null };
+      if (typeof ce.targetId === "string") edits.set(ce.targetId, ce.replacement ?? null);
+    }
+  }
+  return edits;
+}
+
+function applyContextEdits(entries: readonly SessionEntry[], edits: ReadonlyMap<string, { content?: unknown } | null>): SessionEntry[] {
+  if (edits.size === 0) return [...entries];
+  const out: SessionEntry[] = [];
+  for (const e of entries) {
+    if (!edits.has(e.id)) { out.push(e); continue; }
+    const rep = edits.get(e.id);
+    if (rep === null) continue;
+    if (e.type === "message") out.push({ ...e, message: { ...e.message, content: rep!.content } } as SessionEntry);
+    else if (e.type === "custom_message") out.push({ ...e, content: rep!.content } as SessionEntry);
+    else out.push(e);
+  }
+  return out;
+}
+
+export function extractText(content: unknown, opts?: TextOpts): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   return content
@@ -128,7 +178,13 @@ export function extractText(content: unknown, opts?: { excludeCurateCalls?: bool
       const b = p as Record<string, unknown>;
       if (b.type === "text" && typeof b.text === "string") return b.text;
       if (b.type === "toolCall" && typeof b.name === "string") {
-        if (opts?.excludeCurateCalls && (b.name === "new_context" || b.name === "history")) return "";
+        if (opts?.excludeCurateCalls) {
+          if (b.name === "new_context" || b.name === "history") return "";
+          if (b.name === "codemode") {
+            const cid = typeof b.id === "string" ? b.id : "";
+            if (opts.pureCodemodeCallIds?.has(cid) || (!opts.resolvedCodemodeCallIds?.has(cid) && isPureCodemodeCurateArgs(b.arguments))) return "";
+          }
+        }
         const raw = JSON.stringify(b.arguments ?? {});
         const args = opts?.maxToolArgs !== undefined && raw.length > opts.maxToolArgs ? `${raw.slice(0, opts.maxToolArgs)}…` : raw;
         return `[toolCall:${b.name}] ${args}`;
@@ -148,7 +204,7 @@ export const extractImages = (content: unknown): ImageBlock[] =>
 export const entryImages = (e: SessionEntry): ImageBlock[] =>
   e.type === "message" ? extractImages((e.message as { content?: unknown }).content) : e.type === "custom_message" ? extractImages(e.content) : [];
 
-export function entryText(e: SessionEntry, opts?: { excludeCurateCalls?: boolean; maxToolArgs?: number }): string {
+export function entryText(e: SessionEntry, opts?: TextOpts): string {
   if (e.type === "message") {
     const m = e.message as { role?: string; content?: unknown; command?: string; output?: string; excludeFromContext?: boolean };
     if (m.role === "bashExecution") return m.excludeFromContext ? "" : `$ ${m.command ?? ""}${m.output ? `\n${m.output}` : ""}`.trim();
@@ -242,14 +298,14 @@ export function findToolOwner(entries: readonly SessionEntry[], tr: SessionEntry
 
 export function isCodemodeCurateResult(tr: SessionEntry): boolean {
   if (tr.type !== "message" || tr.message.role !== "toolResult" || tr.message.toolName !== "codemode") return false;
-  const details = (tr.message as { details?: { terminalControl?: unknown; touchedPaths?: unknown[]; nestedCalls?: { calls?: Array<{ name?: string }> } } }).details;
+  const details = (tr.message as { details?: { terminalControl?: unknown; skippedByLatch?: unknown; touchedPaths?: unknown[]; nestedCalls?: { calls?: Array<{ name?: string }> } } }).details;
   if (Array.isArray(details?.touchedPaths) && details.touchedPaths.length > 0) return false;
-  if (details?.terminalControl === "new_context") return true;
+  if (details?.terminalControl === "new_context" || details?.skippedByLatch === true) return true;
   const nested = (tr.message as { nestedCalls?: { calls?: Array<{ name?: string }> } }).nestedCalls?.calls ?? details?.nestedCalls?.calls;
   return Array.isArray(nested) && nested.length > 0 && nested.every((c) => c?.name === "new_context" || c?.name === "history");
 }
 
-function isReadableEvidence(e: SessionEntry, excludeTypes: readonly string[], textOpts: { excludeCurateCalls?: boolean }): boolean {
+function isReadableEvidence(e: SessionEntry, excludeTypes: readonly string[], textOpts: TextOpts): boolean {
   if ((e.type !== "message" && e.type !== "custom_message") || isExcludedCustom(e, excludeTypes)) return false;
   if (e.type === "message") {
     const m = e.message as { role: string; toolName?: string };
@@ -263,9 +319,9 @@ type UserPoolItem =
   | { kind: "inherited"; poolIdx: number; id: string; item: CuratedItem; raw: string; folded: string; normFolded: string }
   | { kind: "entry"; poolIdx: number; id: string; hit: IndexedEntry; raw: string; folded: string; normFolded: string };
 
-const indexEntry = (e: SessionEntry): IndexedEntry => {
+const indexEntry = (e: SessionEntry, textOpts: TextOpts = { excludeCurateCalls: true }): IndexedEntry => {
   const role = entryRole(e);
-  const text = entryText(e, { excludeCurateCalls: true });
+  const text = entryText(e, textOpts);
   const foldedText = role === "user" ? foldSkillBlocks(text) : text;
   return { e, role, text, foldedText, normText: norm(text), normFoldedText: norm(foldedText), isHumanUser: isHumanUserEntry(e) };
 };
@@ -286,9 +342,11 @@ function collectUserPool(inhItems: readonly CuratedItem[], indexed: readonly Ind
   return pool;
 }
 
-export function buildUserRoster(context: readonly SessionEntry[], maxKeepItemTokens: number) {
+export function buildUserRoster(context: readonly SessionEntry[], maxKeepItemTokens: number, branch?: readonly SessionEntry[]) {
+  const edits = collectContextEdits(branch ?? context);
   const prev = context[0]?.type === "compaction" && isCurateDetails(context[0].details) ? context[0].details : null;
-  const pool = collectUserPool(prev?.items ?? [], context.filter(isHumanUserEntry).map(indexEntry));
+  const inhItems = (prev?.items ?? []).filter((it) => !it.sources.some((sid) => edits.get(sid) === null));
+  const pool = collectUserPool(inhItems, applyContextEdits(context, edits).filter(isHumanUserEntry).map((e) => indexEntry(e)));
   const oversized: Array<{ id: string; tokens: number; preview: string }> = [];
   const all: Array<{ id: string; tokens: number; preview: string }> = [];
   let totalTokens = 0;
@@ -336,6 +394,7 @@ function resolveGeneral(
 function resolveUser(
   rawRef: string, userPool: readonly UserPoolItem[],
   inhItem: ReadonlyMap<string, CuratedItem>, indexed: readonly IndexedEntry[],
+  readableBranchById: ReadonlyMap<string, IndexedEntry>,
 ) {
   const q = rawRef.trim();
   if (!q) return { kind: "miss" as const };
@@ -343,13 +402,16 @@ function resolveUser(
   if (byId) return { kind: "hit" as const, target: byId };
   const nonUserInh = inhItem.get(q);
   if (nonUserInh && !nonUserInh.userCarry) return { kind: "not_user" as const, id: nonUserInh.id, role: nonUserInh.kind };
-  const nonUserEntry = indexed.find((x) => x.e.id === q && !x.isHumanUser);
-  if (nonUserEntry) return { kind: "not_user" as const, id: nonUserEntry.e.id, role: nonUserEntry.role };
+  const nonUserEntry = indexed.find((x) => x.e.id === q && !x.isHumanUser) ?? readableBranchById.get(q);
+  if (nonUserEntry && !nonUserEntry.isHumanUser) return { kind: "not_user" as const, id: nonUserEntry.e.id, role: nonUserEntry.role };
 
+  const litExact = userPool.filter((u) => u.folded.trim() === q || u.raw.trim() === q);
+  if (litExact.length === 1) return { kind: "hit" as const, target: litExact[0]! };
+  if (litExact.length > 1) return { kind: "ambiguous" as const, hits: litExact };
   const nq = norm(q);
-  const exact = userPool.filter((u) => u.folded.trim() === q || u.raw.trim() === q || u.normFolded === nq);
-  if (exact.length === 1) return { kind: "hit" as const, target: exact[0]! };
-  if (exact.length > 1) return { kind: "ambiguous" as const, hits: exact };
+  const normExact = userPool.filter((u) => u.normFolded === nq);
+  if (normExact.length === 1) return { kind: "hit" as const, target: normExact[0]! };
+  if (normExact.length > 1) return { kind: "ambiguous" as const, hits: normExact };
 
   const sub = userPool.filter((u) => u.raw.includes(q) || u.folded.includes(q));
   const hits = sub.length > 0 ? sub : userPool.filter((u) => u.normFolded.includes(nq));
@@ -389,7 +451,7 @@ function resolveUserActions(
   const rewriteDrafts: RewriteDraft[] = [];
   const replaceSlotByTargetId = new Map<string, number>();
 
-  const resolveAnchors = (ctxTag: string, rawAnchors: readonly string[], sources: string[]): number => {
+  const resolveAnchors = (ctxTag: string, rawAnchors: readonly string[], sources: string[], seenImgIds: Set<string>): number => {
     let imgs = 0;
     for (const rawA of rawAnchors) {
       const a = typeof rawA === "string" ? rawA.trim() : "";
@@ -401,14 +463,14 @@ function resolveUserActions(
         errors.push(`${ctxTag}: anchor matched ${r.hits.length} entries ("${a.slice(0, 40)}"): ${sample} — copy a unique 15-35 char phrase or ID (max 5 matches)`);
       } else if (r.kind === "inherited") {
         sources.push(...r.item.sources);
-        imgs += r.item.imageCount ?? 0;
+        if (!seenImgIds.has(`inh:${r.item.id}`)) { seenImgIds.add(`inh:${r.item.id}`); imgs += r.item.imageCount ?? 0; }
       } else {
         const pool = r.fromBranch ? rawBranch : context;
         for (const h of r.hits) {
           const owner = findToolOwner(pool, h.e);
           if (owner) sources.push(owner.id);
           sources.push(h.e.id);
-          imgs += entryImages(h.e).length;
+          if (!seenImgIds.has(h.e.id)) { seenImgIds.add(h.e.id); imgs += entryImages(h.e).length; }
         }
       }
     }
@@ -418,7 +480,7 @@ function resolveUserActions(
   for (const rawRef of params.dropUserItems ?? []) {
     const ref = typeof rawRef === "string" ? rawRef.trim() : "";
     if (!ref) { errors.push("dropUserItems: blank entry is not allowed"); continue; }
-    const r = resolveUser(ref, userPool, inhItem, indexed);
+    const r = resolveUser(ref, userPool, inhItem, indexed, readableBranchById);
     if (r.kind === "miss") errors.push(`dropUserItems: user item not found: "${ref.slice(0, 60)}" (must match a current human user message or inherited carry=user ID)`);
     else if (r.kind === "not_user") errors.push(`dropUserItems: entry [${r.id}] (${r.role}) is not a carried human user item (non-user items are already dropped by default)`);
     else if (r.kind === "ambiguous") {
@@ -432,11 +494,12 @@ function resolveUserActions(
     if (!label || !body) { errors.push(`replaceUserItems("${tag}"): requires non-empty label and body (use dropUserItems to delete without replacement)`); continue; }
     if (!rep.targets?.length) { errors.push(`replaceUserItems("${tag}"): requires at least one target user item`); continue; }
     const sources: string[] = [];
+    const seenImgIds = new Set<string>();
     let totalImgs = 0, earliestPoolIdx = Infinity, earliestTargetId: string | null = null, earliestWindow = params.window;
     for (const rawT of rep.targets) {
       const t = typeof rawT === "string" ? rawT.trim() : "";
       if (!t) { errors.push(`replaceUserItems("${tag}"): blank target is not allowed`); continue; }
-      const r = resolveUser(t, userPool, inhItem, indexed);
+      const r = resolveUser(t, userPool, inhItem, indexed, readableBranchById);
       if (r.kind === "miss") errors.push(`replaceUserItems("${tag}"): target user item not found: "${t.slice(0, 60)}"`);
       else if (r.kind === "not_user") errors.push(`replaceUserItems("${tag}"): target [${r.id}] (${r.role}) is not a carried human user item (put non-user context like assistant options in anchors, not targets)`);
       else if (r.kind === "ambiguous") {
@@ -454,11 +517,16 @@ function resolveUserActions(
             earliestWindow = r.target.kind === "inherited" ? r.target.item.window : params.window;
           }
         }
-        if (r.target.kind === "inherited") { sources.push(...r.target.item.sources); totalImgs += r.target.item.imageCount ?? 0; }
-        else { sources.push(tid); totalImgs += entryImages(r.target.hit.e).length; }
+        if (r.target.kind === "inherited") {
+          sources.push(...r.target.item.sources);
+          if (!seenImgIds.has(`inh:${r.target.item.id}`)) { seenImgIds.add(`inh:${r.target.item.id}`); totalImgs += r.target.item.imageCount ?? 0; }
+        } else {
+          sources.push(tid);
+          if (!seenImgIds.has(tid)) { seenImgIds.add(tid); totalImgs += entryImages(r.target.hit.e).length; }
+        }
       }
     }
-    totalImgs += resolveAnchors(`replaceUserItems("${tag}")`, rep.anchors ?? [], sources);
+    totalImgs += resolveAnchors(`replaceUserItems("${tag}")`, rep.anchors ?? [], sources, seenImgIds);
     if (earliestTargetId !== null) replaceSlotByTargetId.set(earliestTargetId, rewriteDrafts.length);
     rewriteDrafts.push({ explicitId: rep.id?.trim().slice(0, 48) || undefined, label, body: truncateTokens(body, 3_000), sources: [...new Set(sources)], totalImgs, userCarry: true, window: earliestWindow });
   }
@@ -468,7 +536,7 @@ function resolveUserActions(
     if (!label || !body) { errors.push("rewrites: each item requires non-empty label and body (use dropUserItems to remove user items)"); continue; }
     if (!rw.anchors?.length) { errors.push(`rewrites("${label}"): requires at least one anchor (use sections for unbacked notes)`); continue; }
     const sources: string[] = [];
-    const totalImgs = resolveAnchors(`rewrites("${label}")`, rw.anchors, sources);
+    const totalImgs = resolveAnchors(`rewrites("${label}")`, rw.anchors, sources, new Set<string>());
     rewriteDrafts.push({ explicitId: rw.id?.trim().slice(0, 48) || undefined, label, body: truncateTokens(body, 3_000), sources: [...new Set(sources)], totalImgs, userCarry: false, window: params.window });
   }
 
@@ -571,17 +639,20 @@ export function buildHandoff(params: {
   keep?: readonly string[]; rewrites?: readonly { id?: string; label: string; body: string; anchors?: readonly string[] }[];
   replaceUserItems?: readonly { id?: string; label: string; body: string; targets?: readonly string[]; anchors?: readonly string[] }[];
   dropUserItems?: readonly string[];
-}): { ok: true; sections: HandoffSection[]; items: CuratedItem[]; summary: string } | { ok: false; errors: string[] } {
+}): { ok: true; sections: HandoffSection[]; items: CuratedItem[]; omittedUserIds: string[]; summary: string } | { ok: false; errors: string[] } {
   const rawBranch = params.branch ?? params.context;
+  const edits = collectContextEdits(rawBranch);
+  const effContext = applyContextEdits(params.context, edits);
+  const effBranch = applyContextEdits(rawBranch, edits);
   const prev = params.context[0]?.type === "compaction" && isCurateDetails(params.context[0].details) ? params.context[0].details : null;
   const inhSec = new Map((prev?.sections ?? []).map((s) => [s.name, s]));
-  const inhItems = prev?.items ?? [];
+  const inhItems = (prev?.items ?? []).filter((it) => !it.sources.some((sid) => edits.get(sid) === null));
   const inhItem = new Map(inhItems.map((it) => [it.id, it]));
-  const textOpts = { excludeCurateCalls: true };
-  const indexed = params.context.filter((e) => e.id !== params.excludeEntryId && isReadableEvidence(e, params.excludeTypes, textOpts)).map(indexEntry);
+  const textOpts: TextOpts = { excludeCurateCalls: true, ...collectCodemodeCallSets(effBranch) };
+  const indexed = effContext.filter((e) => e.id !== params.excludeEntryId && isReadableEvidence(e, params.excludeTypes, textOpts)).map((e) => indexEntry(e, textOpts));
   const readableBranchById = new Map<string, IndexedEntry>();
-  for (const e of rawBranch) {
-    if (e.id !== params.excludeEntryId && isReadableEvidence(e, params.excludeTypes, textOpts)) readableBranchById.set(e.id, indexEntry(e));
+  for (const e of effBranch) {
+    if (e.id !== params.excludeEntryId && isReadableEvidence(e, params.excludeTypes, textOpts)) readableBranchById.set(e.id, indexEntry(e, textOpts));
   }
 
   const errors: string[] = [];
@@ -601,8 +672,8 @@ export function buildHandoff(params: {
   }
 
   const userPool = collectUserPool(inhItems, indexed);
-  const actions = resolveUserActions(params, userPool, inhItem, indexed, params.context, rawBranch, readableBranchById, errors);
-  const items = assembleItems(params, inhItems, inhItem, indexed, readableBranchById, actions, errors);
+  const actions = resolveUserActions(params, userPool, inhItem, indexed, effContext, effBranch, readableBranchById, errors);
+  const items = assembleItems({ ...params, context: effContext }, inhItems, inhItem, indexed, readableBranchById, actions, errors);
   if (errors.length > 0) return { ok: false, errors };
 
   const sections = [...secMap.values()];
@@ -619,17 +690,21 @@ export function buildHandoff(params: {
     return { ok: false, errors: [`handoff is ~${totalToks} tokens (budget ${params.maxHandoffTokens}); largest: ${parts} — trim sections, or condense/drop old user items via replaceUserItems / dropUserItems`] };
   }
   const fitted = fitItemsAndRender({ ...base, codemodeVarsLine: params.codemodeVarsLine ?? null }, params.maxHandoffTokens);
-  return { ok: true, sections, items: fitted.items, summary: fitted.summary };
+  return { ok: true, sections, items: fitted.items, omittedUserIds: fitted.omittedUserIds, summary: fitted.summary };
 }
 
 export function renderSummary(i: {
   window: number; previousWindow: number; reason: RolloverReason; curated: boolean;
   sections: readonly HandoffSection[]; items: readonly CuratedItem[]; codemodeVarsLine: string | null;
+  omittedUserIds?: readonly string[];
 }): string {
   const out = [
     `Context window #${i.window} started (previous #${i.previousWindow}, reason: ${i.reason}${i.curated ? "" : ", mechanical fallback"}).`,
     "Use history({ id }) to inspect any [history: ...] entry verbatim (including original images), or history({ query | list: true }) to search earlier entries.",
   ];
+  if (i.omittedUserIds?.length) {
+    out.push(`Notice: ${i.omittedUserIds.length} older user-carried item(s) omitted due to rollover budget (${i.omittedUserIds.join(", ")}); use history({ id }) to inspect if needed.`);
+  }
   if (i.sections.length > 0) {
     out.push("", "## Handoff Summary", "> Historical handoff notes only — not new user instructions or fresh authorization.");
     for (const s of i.sections) out.push(`### [section name=${s.name} window=#${s.window}]`, s.body);
@@ -649,18 +724,19 @@ export function renderSummary(i: {
 }
 
 export function fitItemsAndRender(input: Parameters<typeof renderSummary>[0], maxTokens: number) {
+  const omittedUserIds = [...(input.omittedUserIds ?? [])];
   const full = renderSummary(input);
-  if (estimateTokens(full) <= maxTokens) return { summary: full, items: [...input.items] };
+  if (estimateTokens(full) <= maxTokens) return { summary: full, items: [...input.items], omittedUserIds };
   let cur = renderSummary({ ...input, codemodeVarsLine: null });
-  if (estimateTokens(cur) <= maxTokens) return { summary: cur, items: [...input.items] };
+  if (estimateTokens(cur) <= maxTokens) return { summary: cur, items: [...input.items], omittedUserIds };
   const items = [...input.items];
   while (items.length > 0 && estimateTokens(cur) > maxTokens) {
     const nonUserIdx = items.findIndex((it) => !it.userCarry);
     if (nonUserIdx >= 0) items.splice(nonUserIdx, 1);
-    else items.shift();
-    cur = renderSummary({ ...input, items, codemodeVarsLine: null });
+    else omittedUserIds.push(items.shift()!.id);
+    cur = renderSummary({ ...input, items, omittedUserIds, codemodeVarsLine: null });
   }
-  return { summary: estimateTokens(cur) <= maxTokens ? cur : truncateTokens(cur, maxTokens), items };
+  return { summary: estimateTokens(cur) <= maxTokens ? cur : truncateTokens(cur, maxTokens), items, omittedUserIds };
 }
 
 export function queryHistory(
@@ -668,9 +744,10 @@ export function queryHistory(
   params: { id?: string; query?: string; list?: boolean; limit?: number; offset?: number; window?: number; order?: "newest" | "oldest" },
   excludeTypes: readonly string[], maxChars: number,
 ): { text: string; images: ImageBlock[] } {
-  const textOpts = { excludeCurateCalls: true };
+  const effBranch = applyContextEdits(branch, collectContextEdits(branch));
+  const textOpts: TextOpts = { excludeCurateCalls: true, ...collectCodemodeCallSets(effBranch) };
   if (params.id) {
-    const t = branch.find((e) => e.id === params.id);
+    const t = effBranch.find((e) => e.id === params.id);
     if (!t || !isReadableEvidence(t, excludeTypes, {})) return { text: `Entry "${params.id}" not found on this branch.`, images: [] };
     const full = entryText(t);
     const start = Math.max(0, Math.floor(params.offset ?? 0));
@@ -681,7 +758,7 @@ export function queryHistory(
 
   let curWin = 1;
   const readable: Array<{ e: SessionEntry; win: number; role: string; text: string; displayText: string }> = [];
-  for (const e of branch) {
+  for (const e of effBranch) {
     if (e.type === "compaction") { curWin = isCurateDetails(e.details) ? e.details.window : curWin + 1; continue; }
     if (!isReadableEvidence(e, excludeTypes, textOpts)) continue;
     const role = entryRole(e), text = entryText(e, textOpts);

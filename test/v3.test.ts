@@ -20,7 +20,7 @@ import {
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { buildHandoff,
-  CURATE_KIND, DEFAULT_CONFIG, firstLine, fitItemsAndRender, queryHistory, renderSummary, resolveThresholds } from "../src/handoff.ts";
+  CURATE_KIND, DEFAULT_CONFIG, firstLine, fitItemsAndRender, isCodemodeCurateResult, queryHistory, renderSummary, resolveThresholds } from "../src/handoff.ts";
 import { createPiCurateExtension, type ScheduleIdle } from "../src/index.ts";
 
 const TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -1363,6 +1363,79 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       expect(schedReceipt).toContain("End this turn briefly without writing a full user reply");
     } finally {
       host.session.dispose();
+    }
+  });
+
+  test("review regressions: pure codemode protocol exclusion (A7), skippedByLatch zero-tail (A2), literal exact + cross-branch non-user ID (A4), context_edit(null) hiding (A8), deduped imageCount (A9), and fallback omission notice (A12)", () => {
+    const TINY_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b8AAAAASUVORK5CYII=";
+    // A7: pure codemode history/new_context calls do not self-pollute search or keep
+    const u1 = mkEntry({ id: "u-1", type: "message", message: { role: "user", content: "Find token", timestamp: 1 } });
+    const tDump = mkEntry({ id: "t-dump", type: "message", message: { role: "toolResult", toolCallId: "tc-d", toolName: "dump", content: [{ type: "text", text: "DUMP_MARKER_13 unique output" }], isError: false, timestamp: 2 } });
+    const aHistCm = mkEntry({ id: "a-hcm", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tc-hcm", name: "codemode", arguments: { code: "return await history({query:'DUMP_MARKER_13'});" } }], timestamp: 3 } });
+    const tHistCm = mkEntry({
+      id: "t-hcm", type: "message",
+      message: { role: "toolResult", toolCallId: "tc-hcm", toolName: "codemode", content: [{ type: "text", text: "Search DUMP_MARKER_13: 1 hit" }], isError: false, timestamp: 4, nestedCalls: { calls: [{ name: "history" }], complete: true } } as any,
+    });
+    const aLiveCm = mkEntry({ id: "a-live", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tc-live", name: "codemode", arguments: { code: "return await history({query:'DUMP_MARKER_13'});" } }], timestamp: 5 } });
+    expect(queryHistory([u1, tDump, aLiveCm], { query: "DUMP_MARKER_13" }, [], 12_000).text).toContain("1 hit(s)");
+    const keepBuilt = buildHandoff({
+      window: 1, reason: "user", context: [u1, tDump, aHistCm, tHistCm], branch: [u1, tDump, aHistCm, tHistCm],
+      excludeTypes: [], maxHandoffTokens: 32_000, keep: ["DUMP_MARKER_13"],
+    });
+    expect(keepBuilt.ok).toBe(true);
+
+    // A2: codemode toolResult skippedByLatch is treated as pure protocol (no tail rewind)
+    const tLatched = mkEntry({
+      id: "t-latch", type: "message",
+      message: { role: "toolResult", toolCallId: "tc-l", toolName: "codemode", content: [{ type: "text", text: "skipped: control request pending" }], details: { skippedByLatch: true }, isError: false, timestamp: 6 } as any,
+    });
+    expect(isCodemodeCurateResult(tLatched)).toBe(true);
+
+    // A4: literal exact match beats case-folded collision; cross-window non-user ID rejects instead of substring-matching user text
+    const oldAsst = mkEntry({ id: "old-asst-99", type: "message", message: { role: "assistant", content: "Old reply", timestamp: 1 } });
+    const comp = mkEntry({ id: "c-w2", type: "compaction", summary: "W2", firstKeptEntryId: null, tokensBefore: 1000, details: { kind: CURATE_KIND, version: 1, window: 2, reason: "user", curated: true, sections: [], items: [] } });
+    const uFoo = mkEntry({ id: "u-foo-up", type: "message", message: { role: "user", content: "Foo", timestamp: 2 } });
+    const ufoo = mkEntry({ id: "u-foo-lo", type: "message", message: { role: "user", content: "foo", timestamp: 3 } });
+    const uMention = mkEntry({ id: "u-mention", type: "message", message: { role: "user", content: "Please check old-asst-99 carefully", timestamp: 4 } });
+    const branchA4 = [oldAsst, comp, uFoo, ufoo, uMention];
+    const ctxA4 = [comp, uFoo, ufoo, uMention];
+    const litOk = buildHandoff({ window: 2, reason: "user", context: ctxA4, branch: branchA4, excludeTypes: [], maxHandoffTokens: 32_000, dropUserItems: ["Foo"] });
+    expect(litOk.ok).toBe(true);
+    if (litOk.ok) {
+      expect(litOk.items.some((i) => i.id === "u-foo-up")).toBe(false);
+      expect(litOk.items.some((i) => i.id === "u-foo-lo")).toBe(true);
+    }
+    const nonUserRej = buildHandoff({ window: 2, reason: "user", context: ctxA4, branch: branchA4, excludeTypes: [], maxHandoffTokens: 32_000, dropUserItems: ["old-asst-99"] });
+    expect(nonUserRej.ok).toBe(false);
+
+    // A8: context_edit(null) hides entries from history and new_context
+    const hiddenImg = mkEntry({ id: "t-hid", type: "message", message: { role: "toolResult", toolCallId: "tc-hid", toolName: "read", content: [{ type: "text", text: "SECRET_HIDDEN_88" }, { type: "image", data: TINY_PNG, mimeType: "image/png" }], isError: false, timestamp: 1 } });
+    const ceNull = mkEntry({ id: "ce-null", type: "context_edit", targetId: "t-hid", replacement: null });
+    const branchA8 = [u1, hiddenImg, ceNull];
+    expect(queryHistory(branchA8, { id: "t-hid" }, [], 12_000).text).toContain("not found");
+    expect(queryHistory(branchA8, { query: "SECRET_HIDDEN_88" }, [], 12_000).text).toContain("0 hit(s)");
+    const anchorHidden = buildHandoff({ window: 1, reason: "user", context: branchA8, branch: branchA8, excludeTypes: [], maxHandoffTokens: 32_000, rewrites: [{ label: "x", body: "y", anchors: ["t-hid"] }] });
+    expect(anchorHidden.ok).toBe(false);
+
+    // A9: duplicate anchors to same image-bearing source do not double-count imageCount
+    const imgRes = mkEntry({ id: "t-pic", type: "message", message: { role: "toolResult", toolCallId: "tc-pic", toolName: "read", content: [{ type: "text", text: "SCREENSHOT_CAP_42" }, { type: "image", data: TINY_PNG, mimeType: "image/png" }], isError: false, timestamp: 2 } });
+    const rwImg = buildHandoff({
+      window: 1, reason: "user", context: [u1, imgRes], branch: [u1, imgRes], excludeTypes: [], maxHandoffTokens: 32_000,
+      rewrites: [{ id: "pic", label: "capture", body: "one screenshot", anchors: ["t-pic", "SCREENSHOT_CAP_42"] }],
+    });
+    expect(rwImg.ok).toBe(true);
+    if (rwImg.ok) expect(rwImg.summary).toContain("[1 image(s) via history({ id })]");
+
+    // A12: fallback budget eviction of carry=user items emits top-level omission notice
+    const bigUsers = [1, 2, 3].map((n) => mkEntry({ id: `u-big-${n}`, type: "message", message: { role: "user", content: `USER_REQ_${n} ` + "word ".repeat(350), timestamp: n } }));
+    const fb = buildHandoff({
+      window: 1, reason: "fallback", context: bigUsers, branch: bigUsers, excludeTypes: [], maxHandoffTokens: 900,
+      sections: { Task: "Keep going" },
+    });
+    expect(fb.ok).toBe(true);
+    if (fb.ok) {
+      expect(fb.summary).toContain("omitted due to rollover budget");
+      expect(fb.summary).toContain("u-big-1");
     }
   });
 });
