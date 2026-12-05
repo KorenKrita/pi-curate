@@ -684,6 +684,8 @@ export function buildHandoff(params: {
   const totalToks = estimateTokens(renderSummary(base));
   if (totalToks > params.maxHandoffTokens && params.reason !== "fallback") {
     const parts = [
+      ...(params.verifiedEffectsBlock ? [{ tag: "verified_effects", toks: estimateTokens(params.verifiedEffectsBlock) }] : []),
+      ...(params.activePagesBlock ? [{ tag: "active_pages", toks: estimateTokens(params.activePagesBlock) }] : []),
       ...sections.map((s) => ({ tag: `section:${s.name}`, toks: estimateTokens(s.body) })),
       ...items.map((it) => ({ tag: `${it.userCarry ? "user-carry" : it.kind}:${it.id}`, toks: estimateTokens(it.body) })),
     ].sort((a, b) => b.toks - a.toks).slice(0, 12).map((p) => `${p.tag} ~${p.toks}t`).join(", ");

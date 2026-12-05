@@ -76,7 +76,10 @@ const defaultSchedule: ScheduleIdle = (cb, ms) => {
 };
 
 interface CurateState {
-  scheduled: { window: number; reason: RolloverReason; leafId: string | null; sections: HandoffSection[]; items: CuratedItem[]; omittedUserIds?: string[] } | null;
+  scheduled: {
+    window: number; reason: RolloverReason; leafId: string | null; sections: HandoffSection[]; items: CuratedItem[];
+    omittedUserIds?: string[]; verifiedEffectsBlock?: string | null; activePagesBlock?: string | null;
+  } | null;
   pendingCommit: boolean; maintAttempt: number; maintExhaustedWin: number | null;
   remindedWin: number | null; cancelIdleTimer: (() => void) | null;
   idleEligible: boolean; idleActive: boolean; idleReqId: number; lastBusy: boolean;
@@ -161,10 +164,11 @@ function buildBoundary(
   pi: ExtensionAPI, cfg: CurateConfig, win: number, reason: RolloverReason, curated: boolean,
   sections: HandoffSection[], items: CuratedItem[], firstKeptEntryId: string | null, isTidy: boolean,
   omittedUserIds?: readonly string[], windowEntries?: readonly SessionEntry[],
+  frozenBlocks?: { verifiedEffectsBlock?: string | null; activePagesBlock?: string | null },
 ): SessionBoundaryDraft[] {
   const nextWin = win + 1;
-  const verifiedEffectsBlock = windowEntries ? queryEffects(pi, windowEntries) : null;
-  const activePagesBlock = windowEntries ? queryPages(pi, windowEntries) : null;
+  const verifiedEffectsBlock = frozenBlocks ? (frozenBlocks.verifiedEffectsBlock ?? null) : (windowEntries ? queryEffects(pi, windowEntries) : null);
+  const activePagesBlock = frozenBlocks ? (frozenBlocks.activePagesBlock ?? null) : (windowEntries ? queryPages(pi, windowEntries) : null);
   const fitted = fitItemsAndRender({ window: nextWin, previousWindow: win, reason, curated, sections, items, omittedUserIds, codemodeVarsLine: queryVars(pi), verifiedEffectsBlock, activePagesBlock }, cfg.maxHandoffTokens);
   const details: CurateDetails = { kind: CURATE_KIND, version: 1, window: nextWin, reason, curated, sections, items: fitted.items };
   return [
@@ -237,7 +241,7 @@ function makeHelpers(pi: ExtensionAPI, cfg: CurateConfig, st: CurateState) {
     }
     st.pendingCommit = true;
     setBusy();
-    const boundary = buildBoundary(pi, cfg, p.window, p.reason, true, p.sections, p.items, resolveCutId(ctx, p.leafId, cfg.excludeCustomTypes), wasTidy, p.omittedUserIds, contextSlice(branch));
+    const boundary = buildBoundary(pi, cfg, p.window, p.reason, true, p.sections, p.items, resolveCutId(ctx, p.leafId, cfg.excludeCustomTypes), wasTidy, p.omittedUserIds, contextSlice(branch), { verifiedEffectsBlock: p.verifiedEffectsBlock, activePagesBlock: p.activePagesBlock });
     return { entries: mergeBoundary(event.entries, boundary, cfg.excludeCustomTypes), continue: true };
   };
   return { setBusy, cancelIdle, resetWindow, resetSession, isExternal, physWindow, commitScheduled };
@@ -261,14 +265,17 @@ function registerTools(pi: ExtensionAPI, cfg: CurateConfig, st: CurateState, h: 
       if (reason === "model" && u?.tokens != null && u.tokens < cfg.minReclaimTokens) {
         return refuse(`new_context refused: current context is ~${u.tokens} tokens (minimum ${cfg.minReclaimTokens}); pass userRequested: true only if the user explicitly asked.`);
       }
+      const ctxSlice = contextSlice(branch);
+      const verifiedEffectsBlock = queryEffects(pi, ctxSlice);
+      const activePagesBlock = queryPages(pi, ctxSlice);
       const built = buildHandoff({
-        window: win, reason, context: contextSlice(branch), branch, excludeTypes: cfg.excludeCustomTypes,
+        window: win, reason, context: ctxSlice, branch, excludeTypes: cfg.excludeCustomTypes,
         excludeEntryId: lastAssistantId(branch), maxHandoffTokens: cfg.maxHandoffTokens, maxKeepItemTokens: cfg.maxKeepItemTokens,
-        codemodeVarsLine: queryVars(pi), verifiedEffectsBlock: queryEffects(pi, contextSlice(branch)), activePagesBlock: queryPages(pi, contextSlice(branch)), keepSections: params.keepSections, sections: params.sections,
+        codemodeVarsLine: queryVars(pi), verifiedEffectsBlock, activePagesBlock, keepSections: params.keepSections, sections: params.sections,
         keep: params.keep, rewrites: params.rewrites, replaceUserItems: params.replaceUserItems, dropUserItems: params.dropUserItems,
       });
       if (!built.ok) return refuse(`new_context refused (nothing was scheduled; resubmit full call):\n- ${built.errors.join("\n- ")}`);
-      st.scheduled = { window: win, reason, leafId: ctx.sessionManager.getLeafId(), sections: built.sections, items: built.items, omittedUserIds: built.omittedUserIds };
+      st.scheduled = { window: win, reason, leafId: ctx.sessionManager.getLeafId(), sections: built.sections, items: built.items, omittedUserIds: built.omittedUserIds, verifiedEffectsBlock, activePagesBlock };
       h.setBusy();
       const userCarryCount = built.items.filter((it) => it.userCarry).length;
       return {
@@ -433,18 +440,36 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
     registerLifecycle(pi, cfg, st, h, opts?.scheduleIdle ?? defaultSchedule);
 
     // Zero-side-effect dry-run planner for codemode `curate.plan(args)`
-    let lastBranchProvider: (() => readonly SessionEntry[]) | null = null;
-    pi.on("before_agent_start", (_e, ctx) => { lastBranchProvider = () => ctx.sessionManager.getBranch(); });
-    pi.on("turn_end", (_e, ctx) => { lastBranchProvider = () => ctx.sessionManager.getBranch(); });
-    pi.on("session_start", (_e, ctx) => { lastBranchProvider = () => ctx.sessionManager.getBranch(); });
-    pi.on("session_tree", (_e, ctx) => { lastBranchProvider = () => ctx.sessionManager.getBranch(); });
+    let lastCtx: ExtensionContext | null = null;
+    const captureCtx = (_e: unknown, ctx: ExtensionContext) => { lastCtx = ctx; };
+    pi.on("before_agent_start", captureCtx);
+    pi.on("turn_end", captureCtx);
+    pi.on("session_start", captureCtx);
+    pi.on("session_tree", captureCtx);
     pi.events?.on?.("pi-curate:plan-sync", (payload: unknown) => {
       if (!payload || typeof payload !== "object") return;
       const p = payload as { args?: Record<string, unknown>; branch?: readonly SessionEntry[]; value?: unknown };
-      const branch = p.branch ?? lastBranchProvider?.() ?? [];
+      const branch = p.branch ?? lastCtx?.sessionManager.getBranch() ?? [];
       const win = windowOfBranch(branch);
       const a = (p.args && typeof p.args === "object" ? p.args : {}) as Record<string, unknown>;
+      const fail = (err: string) => { p.value = { ok: false, window: win, nextWindow: win + 1, budget: cfg.maxHandoffTokens, errors: [err] }; };
+      if (lastCtx && h.isExternal(lastCtx)) { fail(`model "${lastCtx.model?.id}" is managed by externalCompactionModels.`); return; }
+      if (st.scheduled && st.scheduled.window === win) { fail(`a rollover for window #${win + 1} is already scheduled; finish this turn to commit it.`); return; }
+      const hasPayload = Boolean(
+        (Array.isArray(a.keepSections) && a.keepSections.length) ||
+        (a.sections && typeof a.sections === "object" && Object.keys(a.sections).length) ||
+        (Array.isArray(a.keep) && a.keep.length) ||
+        (Array.isArray(a.rewrites) && a.rewrites.length) ||
+        (Array.isArray(a.replaceUserItems) && a.replaceUserItems.length) ||
+        (Array.isArray(a.dropUserItems) && a.dropUserItems.length),
+      );
+      if (!hasPayload) { fail("empty call (v3 is single-step — pass sections/rewrites directly)"); return; }
       const reason: RolloverReason = st.maintAttempt > 0 ? "fallback" : a.userRequested ? "user" : st.idleActive ? "host" : "model";
+      const u = lastCtx?.getContextUsage();
+      if (reason === "model" && u?.tokens != null && u.tokens < cfg.minReclaimTokens) {
+        fail(`current context is ~${u.tokens} tokens (minimum ${cfg.minReclaimTokens}); pass userRequested: true only if the user explicitly asked.`);
+        return;
+      }
       const ctxSlice = contextSlice(branch);
       const built = buildHandoff({
         window: win, reason, context: ctxSlice, branch, excludeTypes: cfg.excludeCustomTypes,

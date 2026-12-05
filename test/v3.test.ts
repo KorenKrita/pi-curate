@@ -1468,6 +1468,7 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
         activePagesBlock: "<active_pages>\n" + "page line ".repeat(400) + "\n</active_pages>",
       });
       expect(overBudget.ok).toBe(false);
+      if (!overBudget.ok) expect(overBudget.errors[0]).toContain("active_pages");
       void events;
     } finally {
       host.session.dispose();
