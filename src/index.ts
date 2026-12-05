@@ -117,6 +117,12 @@ function queryEffects(pi: ExtensionAPI, entries: readonly SessionEntry[]): strin
   return typeof holder.value === "string" && holder.value.trim() ? holder.value.trim() : null;
 }
 
+function queryPages(pi: ExtensionAPI, entries: readonly SessionEntry[]): string | null {
+  const holder: { entries: readonly SessionEntry[]; limit: number; value?: string | null } = { entries, limit: 10, value: null };
+  (pi.events as { emit?: (ev: string, data: unknown) => void })?.emit?.("pi-codemode:query-pages-sync", holder);
+  return typeof holder.value === "string" && holder.value.trim() ? holder.value.trim() : null;
+}
+
 function buildPreflightBlock(branch: readonly SessionEntry[], cfg: CurateConfig): string {
   const roster = buildUserRoster(contextSlice(branch), cfg.maxKeepItemTokens, branch);
   const notes = [`User snowball: ${roster.count} item(s) (~${roster.totalTokens}t / ${cfg.maxHandoffTokens}t budget).`];
@@ -158,7 +164,8 @@ function buildBoundary(
 ): SessionBoundaryDraft[] {
   const nextWin = win + 1;
   const verifiedEffectsBlock = windowEntries ? queryEffects(pi, windowEntries) : null;
-  const fitted = fitItemsAndRender({ window: nextWin, previousWindow: win, reason, curated, sections, items, omittedUserIds, codemodeVarsLine: queryVars(pi), verifiedEffectsBlock }, cfg.maxHandoffTokens);
+  const activePagesBlock = windowEntries ? queryPages(pi, windowEntries) : null;
+  const fitted = fitItemsAndRender({ window: nextWin, previousWindow: win, reason, curated, sections, items, omittedUserIds, codemodeVarsLine: queryVars(pi), verifiedEffectsBlock, activePagesBlock }, cfg.maxHandoffTokens);
   const details: CurateDetails = { kind: CURATE_KIND, version: 1, window: nextWin, reason, curated, sections, items: fitted.items };
   return [
     { type: "compaction", summary: fitted.summary, firstKeptEntryId, details },
@@ -257,7 +264,7 @@ function registerTools(pi: ExtensionAPI, cfg: CurateConfig, st: CurateState, h: 
       const built = buildHandoff({
         window: win, reason, context: contextSlice(branch), branch, excludeTypes: cfg.excludeCustomTypes,
         excludeEntryId: lastAssistantId(branch), maxHandoffTokens: cfg.maxHandoffTokens, maxKeepItemTokens: cfg.maxKeepItemTokens,
-        codemodeVarsLine: queryVars(pi), verifiedEffectsBlock: queryEffects(pi, contextSlice(branch)), keepSections: params.keepSections, sections: params.sections,
+        codemodeVarsLine: queryVars(pi), verifiedEffectsBlock: queryEffects(pi, contextSlice(branch)), activePagesBlock: queryPages(pi, contextSlice(branch)), keepSections: params.keepSections, sections: params.sections,
         keep: params.keep, rewrites: params.rewrites, replaceUserItems: params.replaceUserItems, dropUserItems: params.dropUserItems,
       });
       if (!built.ok) return refuse(`new_context refused (nothing was scheduled; resubmit full call):\n- ${built.errors.join("\n- ")}`);
@@ -424,6 +431,44 @@ export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>;
     const h = makeHelpers(pi, cfg, st);
     registerTools(pi, cfg, st, h);
     registerLifecycle(pi, cfg, st, h, opts?.scheduleIdle ?? defaultSchedule);
+
+    // Zero-side-effect dry-run planner for codemode `curate.plan(args)`
+    let lastBranchProvider: (() => readonly SessionEntry[]) | null = null;
+    pi.on("before_agent_start", (_e, ctx) => { lastBranchProvider = () => ctx.sessionManager.getBranch(); });
+    pi.on("turn_end", (_e, ctx) => { lastBranchProvider = () => ctx.sessionManager.getBranch(); });
+    pi.on("session_start", (_e, ctx) => { lastBranchProvider = () => ctx.sessionManager.getBranch(); });
+    pi.on("session_tree", (_e, ctx) => { lastBranchProvider = () => ctx.sessionManager.getBranch(); });
+    pi.events?.on?.("pi-curate:plan-sync", (payload: unknown) => {
+      if (!payload || typeof payload !== "object") return;
+      const p = payload as { args?: Record<string, unknown>; branch?: readonly SessionEntry[]; value?: unknown };
+      const branch = p.branch ?? lastBranchProvider?.() ?? [];
+      const win = windowOfBranch(branch);
+      const a = (p.args && typeof p.args === "object" ? p.args : {}) as Record<string, unknown>;
+      const reason: RolloverReason = st.maintAttempt > 0 ? "fallback" : a.userRequested ? "user" : st.idleActive ? "host" : "model";
+      const ctxSlice = contextSlice(branch);
+      const built = buildHandoff({
+        window: win, reason, context: ctxSlice, branch, excludeTypes: cfg.excludeCustomTypes,
+        excludeEntryId: lastAssistantId(branch), maxHandoffTokens: cfg.maxHandoffTokens, maxKeepItemTokens: cfg.maxKeepItemTokens,
+        codemodeVarsLine: queryVars(pi), verifiedEffectsBlock: queryEffects(pi, ctxSlice), activePagesBlock: queryPages(pi, ctxSlice),
+        keepSections: Array.isArray(a.keepSections) ? (a.keepSections as string[]) : undefined,
+        sections: a.sections && typeof a.sections === "object" ? (a.sections as Record<string, string>) : undefined,
+        keep: Array.isArray(a.keep) ? (a.keep as string[]) : undefined,
+        rewrites: Array.isArray(a.rewrites) ? (a.rewrites as never) : undefined,
+        replaceUserItems: Array.isArray(a.replaceUserItems) ? (a.replaceUserItems as never) : undefined,
+        dropUserItems: Array.isArray(a.dropUserItems) ? (a.dropUserItems as string[]) : undefined,
+      });
+      p.value = built.ok
+        ? {
+            ok: true, window: win, nextWindow: win + 1, budget: cfg.maxHandoffTokens,
+            tokens: estimateTokens(built.summary),
+            sectionsCount: built.sections.length,
+            itemsCount: built.items.length,
+            userCarryCount: built.items.filter((it) => it.userCarry).length,
+            omittedUserIds: built.omittedUserIds,
+            resolvedItems: built.items.map((it) => ({ id: it.id, kind: it.kind, window: it.window, sources: it.sources, ...(it.userCarry ? { userCarry: true } : {}) })),
+          }
+        : { ok: false, window: win, nextWindow: win + 1, budget: cfg.maxHandoffTokens, errors: built.errors };
+    });
   };
 }
 

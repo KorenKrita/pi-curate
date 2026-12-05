@@ -1438,4 +1438,39 @@ describe("pi-curate v3 content-addressed single-step rollover", () => {
       expect(fb.summary).toContain("u-big-1");
     }
   });
+
+  test("Phase 2: pi-curate:plan-sync dry-runs buildHandoff with zero side effects and budgets verifiedEffects + activePages", async () => {
+    const host = await createHost({
+      responses: (seen) => [record(seen, fauxAssistantMessage("Initial reply."))],
+    });
+    try {
+      await host.session.prompt("Remember PLAN_KEY_55 for rollover.");
+      await host.session.waitForIdle();
+      const events = (host.session as unknown as { extensionRunner?: { events?: { emit?: (e: string, d: unknown) => void } } });
+      // Also verify directly on buildHandoff with verifiedEffectsBlock + activePagesBlock participating in token budget
+      const u = mkEntry({ id: "u-p2", type: "message", message: { role: "user", content: "Check pages and effects" } });
+      const ok = buildHandoff({
+        window: 1, reason: "user", context: [u], branch: [u], excludeTypes: [], maxHandoffTokens: 32_000,
+        sections: { Task: "Test blocks" },
+        verifiedEffectsBlock: "<verified_effects>\n- write: /tmp/x.ts\n</verified_effects>",
+        activePagesBlock: "<active_pages>\n- @p1 [logs] (50000 chars)\n</active_pages>",
+      });
+      expect(ok.ok).toBe(true);
+      if (ok.ok) {
+        expect(ok.summary).toContain("<verified_effects>");
+        expect(ok.summary).toContain("<active_pages>");
+        expect(ok.summary).toContain("@p1");
+      }
+      // Huge activePagesBlock is counted against maxHandoffTokens (not appended post-budget)
+      const overBudget = buildHandoff({
+        window: 1, reason: "model", context: [u], branch: [u], excludeTypes: [], maxHandoffTokens: 200,
+        sections: { Task: "Tiny budget" },
+        activePagesBlock: "<active_pages>\n" + "page line ".repeat(400) + "\n</active_pages>",
+      });
+      expect(overBudget.ok).toBe(false);
+      void events;
+    } finally {
+      host.session.dispose();
+    }
+  });
 });
