@@ -1,19 +1,16 @@
 import { findCutPoint, type ExtensionAPI, type ExtensionContext, type SessionBoundaryDraft, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
-  buildHandoff, buildUserRoster, CURATE_KIND, entryImages, entryText, estimateTokens, findToolOwner,
-  fitItemsAndRender, foldSkillBlocks, isCodemodeCurateResult, isCurateDetails, isExcludedCustom,
-  isHumanUserEntry, loadConfig, queryHistory, readCompactionSettings, resolveThresholds,
-  trimBlankEdgeLines, truncateTokens, windowOfBranch, type CurateConfig, type CuratedItem,
+  buildHandoff, buildUserRoster, CURATE_KIND, estimateTokens, findToolOwner,
+  fitItemsAndRender, isCodemodeCurateResult, isCurateDetails, isExcludedCustom,
+  isHumanUserEntry, loadConfig, makeVerbatimItem, queryHistory, readCompactionSettings,
+  resolveThresholds, windowOfBranch, type CurateConfig, type CuratedItem,
   type CurateDetails, type HandoffSection, type RolloverReason,
 } from "./handoff.ts";
 
 const CT = {
-  reminder: "pi-curate/reminder",
-  maint: "pi-curate/maintenance",
-  idle: "pi-curate/idle-tidy",
-  cont: "pi-curate/continue",
-  tidyCont: "pi-curate/tidy-continue",
+  reminder: "pi-curate/reminder", maint: "pi-curate/maintenance",
+  idle: "pi-curate/idle-tidy", cont: "pi-curate/continue", tidyCont: "pi-curate/tidy-continue",
 } as const;
 
 const GUIDANCE_BODY = `## Context rollover and history
@@ -44,53 +41,30 @@ const CHEAT_SHEET = [
   'Minimal example: new_context({ sections: { Task: "...", State: "...", Decisions: "...", Next: "...", Refs: "..." } })',
 ].join("\n");
 
-const NEW_CTX_PARAMS = Type.Object(
-  {
-    keepSections: Type.Optional(Type.Array(Type.String(), { description: "Inherited section names from the prior window to keep verbatim." })),
-    sections: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "High-level summary sections (Task, State, Decisions, Next, Refs). Empty string omits a section." })),
-    keep: Type.Optional(Type.Array(Type.String(), { description: "Unique 15–35 char verbatim phrases (from this window) or inherited IDs for assistant/tool/machine entries to preserve verbatim. Human user messages are auto-kept and never needed here." })),
-    rewrites: Type.Optional(
-      Type.Array(
-        Type.Object(
-          {
-            id: Type.Optional(Type.String({ description: "Optional explicit ID." })),
-            label: Type.String({ description: "Short title (required)." }),
-            body: Type.String({ description: "Distilled work/tool summary (required, non-empty). Never removes cited user items and does not snowball." }),
-            anchors: Type.Array(Type.String(), { description: "Required backing anchors: copy a unique 15–35 char verbatim phrase from the target reply/tool output, or use an inherited/history ID; avoid bare paths, commit hashes, or repeated terms (>5 matches are refused)." }),
-          },
-          { additionalProperties: false },
-        ),
-        { description: "Distill work/tool/assistant evidence and attach [history: id]. Never removes cited user messages and does not snowball." },
-      ),
-    ),
-    replaceUserItems: Type.Optional(
-      Type.Array(
-        Type.Object(
-          {
-            id: Type.Optional(Type.String({ description: "Optional explicit ID." })),
-            label: Type.String({ description: "Short title (required)." }),
-            body: Type.String({ description: "Self-contained model note replacing the targeted user item(s) in place; carries across windows as kind=rewrite carry=user note=model." }),
-            targets: Type.Array(Type.String(), { description: "Required list of carried/human user items to replace (matched by ID -> exact full user text -> unique substring; separate system messages like <day_pulse_tick> are excluded, so short replies like \"1\" or \"3\" match directly without needing an ID; automatically added to sources)." }),
-            anchors: Type.Optional(Type.Array(Type.String(), { description: "Optional extra non-replaced context to cite in [history: ...] (e.g. a unique 15–35 char verbatim phrase from the assistant options turn for a short reply like \"3\"; avoid repeated terms >5x)." })),
-          },
-          { additionalProperties: false },
-        ),
-        { description: "Replace/condense carried human user items in place with a self-contained snowballed note. Use for oversized/noisy messages, short replies depending on dropped assistant context (e.g. \"3\"), or budget warnings." },
-      ),
-    ),
-    dropUserItems: Type.Optional(Type.Array(Type.String(), { description: "Remove obsolete or noisy carried human user items from future rollovers (matched by ID -> exact full user text -> unique substring; skip tiny routine confirmations like \"ok\" on normal rollovers; raw history stays intact)." })),
-    userRequested: Type.Optional(Type.Boolean({ description: "Set true only when the user explicitly asked to roll over now." })),
-  },
-  { additionalProperties: false },
-);
+const NEW_CTX_PARAMS = Type.Object({
+  keepSections: Type.Optional(Type.Array(Type.String(), { description: "Inherited section names from the prior window to keep verbatim." })),
+  sections: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "High-level summary sections (Task, State, Decisions, Next, Refs). Empty string omits a section." })),
+  keep: Type.Optional(Type.Array(Type.String(), { description: "Unique 15–35 char verbatim phrases (from this window) or inherited IDs for assistant/tool/machine entries to preserve verbatim. Human user messages are auto-kept and never needed here." })),
+  rewrites: Type.Optional(Type.Array(Type.Object({
+    id: Type.Optional(Type.String({ description: "Optional explicit ID." })),
+    label: Type.String({ description: "Short title (required)." }),
+    body: Type.String({ description: "Distilled work/tool summary (required, non-empty). Never removes cited user items and does not snowball." }),
+    anchors: Type.Array(Type.String(), { description: "Required backing anchors: copy a unique 15–35 char verbatim phrase from the target reply/tool output, or use an inherited/history ID; avoid bare paths, commit hashes, or repeated terms (>5 matches are refused)." }),
+  }, { additionalProperties: false }), { description: "Distill work/tool/assistant evidence and attach [history: id]. Never removes cited user messages and does not snowball." })),
+  replaceUserItems: Type.Optional(Type.Array(Type.Object({
+    id: Type.Optional(Type.String({ description: "Optional explicit ID." })),
+    label: Type.String({ description: "Short title (required)." }),
+    body: Type.String({ description: "Self-contained model note replacing the targeted user item(s) in place; carries across windows as kind=rewrite carry=user note=model." }),
+    targets: Type.Array(Type.String(), { description: "Required list of carried/human user items to replace (matched by ID -> exact full user text -> unique substring; separate system messages like <day_pulse_tick> are excluded, so short replies like \"1\" or \"3\" match directly without needing an ID; automatically added to sources)." }),
+    anchors: Type.Optional(Type.Array(Type.String(), { description: "Optional extra non-replaced context to cite in [history: ...] (e.g. a unique 15–35 char verbatim phrase from the assistant options turn for a short reply like \"3\"; avoid repeated terms >5x)." })),
+  }, { additionalProperties: false }), { description: "Replace/condense carried human user items in place with a self-contained snowballed note. Use for oversized/noisy messages, short replies depending on dropped assistant context (e.g. \"3\"), or budget warnings." })),
+  dropUserItems: Type.Optional(Type.Array(Type.String(), { description: "Remove obsolete or noisy carried human user items from future rollovers (matched by ID -> exact full user text -> unique substring; skip tiny routine confirmations like \"ok\" on normal rollovers; raw history stays intact)." })),
+  userRequested: Type.Optional(Type.Boolean({ description: "Set true only when the user explicitly asked to roll over now." })),
+}, { additionalProperties: false });
 
 const HISTORY_PARAMS = Type.Object({
-  id: Type.Optional(Type.String()),
-  query: Type.Optional(Type.String()),
-  list: Type.Optional(Type.Boolean()),
-  limit: Type.Optional(Type.Number()),
-  offset: Type.Optional(Type.Number()),
-  window: Type.Optional(Type.Number()),
+  id: Type.Optional(Type.String()), query: Type.Optional(Type.String()), list: Type.Optional(Type.Boolean()),
+  limit: Type.Optional(Type.Number()), offset: Type.Optional(Type.Number()), window: Type.Optional(Type.Number()),
   order: Type.Optional(Type.Union([Type.Literal("newest"), Type.Literal("oldest")])),
 });
 
@@ -100,6 +74,13 @@ const defaultSchedule: ScheduleIdle = (cb, ms) => {
   t.unref();
   return () => clearTimeout(t);
 };
+
+interface CurateState {
+  scheduled: { window: number; reason: RolloverReason; leafId: string | null; sections: HandoffSection[]; items: CuratedItem[] } | null;
+  pendingCommit: boolean; maintAttempt: number; maintExhaustedWin: number | null;
+  remindedWin: number | null; cancelIdleTimer: (() => void) | null;
+  idleEligible: boolean; idleActive: boolean; idleReqId: number; lastBusy: boolean;
+}
 
 function contextSlice(branch: readonly SessionEntry[]): SessionEntry[] {
   for (let i = branch.length - 1; i >= 0; i--) {
@@ -130,398 +111,310 @@ function queryVars(pi: ExtensionAPI): string | null {
   return typeof holder.value === "string" && holder.value.trim() ? holder.value.trim() : null;
 }
 
+function buildPreflightBlock(branch: readonly SessionEntry[], cfg: CurateConfig): string {
+  const roster = buildUserRoster(contextSlice(branch), cfg.maxKeepItemTokens);
+  const notes = [`User snowball: ${roster.count} item(s) (~${roster.totalTokens}t / ${cfg.maxHandoffTokens}t budget).`];
+  const shown = new Set<string>();
+  if (roster.oversized.length > 0) {
+    notes.push("Oversized user items (> limit; handle with replaceUserItems or dropUserItems):", ...roster.oversized.slice(0, 5).map((o) => { shown.add(o.id); return `  - [${o.id}] (~${o.tokens}t) ${o.preview}`; }));
+  }
+  if (cfg.maxHandoffTokens > 0 && roster.totalTokens * 2 >= cfg.maxHandoffTokens) {
+    const topExtra = roster.largest.filter((x) => !shown.has(x.id)).slice(0, 5);
+    if (topExtra.length > 0) notes.push("Largest carried user items (snowball >= 50% budget; condense/drop if stale):", ...topExtra.map((o) => `  - [${o.id}] (~${o.tokens}t) ${o.preview}`));
+  }
+  return `${CHEAT_SHEET}\n${notes.join("\n")}`;
+}
+
+function resolveCutId(ctx: ExtensionContext, leafId: string | null, excludeTypes: readonly string[]): string | null {
+  const ctxEntries = contextSlice(ctx.sessionManager.getBranch());
+  const start = ctxEntries[0]?.type === "compaction" ? 1 : 0;
+  const from = leafId ? ctxEntries.findIndex((e) => e.id === leafId) : start - 1;
+  for (let i = Math.max(start, from + 1); i < ctxEntries.length; i++) {
+    const e = ctxEntries[i]!;
+    if (e.type === "custom_message") {
+      if (!isExcludedCustom(e, excludeTypes)) return e.id;
+      continue;
+    }
+    if (e.type !== "message") continue;
+    const m = e.message as { role: string; toolName?: string };
+    if (m.role === "user" || m.role === "bashExecution") return e.id;
+    if (m.role === "toolResult" && m.toolName !== "new_context" && m.toolName !== "history" && !isCodemodeCurateResult(e)) {
+      return findToolOwner(ctxEntries, e)?.id ?? e.id;
+    }
+  }
+  return null;
+}
+
+function buildBoundary(
+  pi: ExtensionAPI, cfg: CurateConfig, win: number, reason: RolloverReason, curated: boolean,
+  sections: HandoffSection[], items: CuratedItem[], firstKeptEntryId: string | null, isTidy: boolean,
+): SessionBoundaryDraft[] {
+  const nextWin = win + 1;
+  const fitted = fitItemsAndRender({ window: nextWin, previousWindow: win, reason, curated, sections, items, codemodeVarsLine: queryVars(pi) }, cfg.maxHandoffTokens);
+  const details: CurateDetails = { kind: CURATE_KIND, version: 1, window: nextWin, reason, curated, sections, items: fitted.items };
+  return [
+    { type: "compaction", summary: fitted.summary, firstKeptEntryId, details },
+    {
+      type: "custom_message", customType: isTidy ? CT.tidyCont : CT.cont, display: true,
+      content: isTidy
+        ? "Idle context tidy complete. Stop here and wait for the user."
+        : "Context rollover complete. Resume only unfinished user-requested work from this handoff; if the user's request is already complete or only rollover was requested, stop and wait for the user.",
+      details: { piKind: "rollover", window: nextWin },
+    },
+  ];
+}
+
+function mergeBoundary(eventEntries: readonly SessionBoundaryDraft[], boundary: readonly SessionBoundaryDraft[], excludeTypes: readonly string[]): SessionBoundaryDraft[] {
+  const pre: SessionBoundaryDraft[] = [], postBiz: SessionBoundaryDraft[] = [];
+  for (const e of eventEntries) {
+    if (e.type === "custom_message" && !isExcludedCustom(e as unknown as SessionEntry, excludeTypes)) postBiz.push(e);
+    else pre.push(e);
+  }
+  return [...pre, ...boundary, ...postBiz];
+}
+
+function makeHelpers(pi: ExtensionAPI, cfg: CurateConfig, st: CurateState) {
+  const emit = (ev: string) => (pi.events as { emit?: (e: string, d: unknown) => void })?.emit?.(ev, undefined);
+  const setBusy = () => {
+    const busy = Boolean(st.scheduled || st.pendingCommit || st.maintAttempt > 0 || st.idleActive);
+    if (busy !== st.lastBusy) {
+      st.lastBusy = busy;
+      emit(busy ? "pi-curate:busy" : "pi-curate:idle");
+    }
+  };
+  const cancelIdle = () => {
+    st.cancelIdleTimer?.();
+    st.cancelIdleTimer = null;
+  };
+  const resetWindow = () => {
+    st.scheduled = null;
+    st.pendingCommit = false;
+    st.maintAttempt = 0;
+    st.idleActive = false;
+    setBusy();
+  };
+  const resetSession = () => {
+    cancelIdle();
+    st.remindedWin = null;
+    st.maintExhaustedWin = null;
+    resetWindow();
+  };
+  const isExternal = (ctx: ExtensionContext) => Boolean(ctx.model?.id && cfg.externalCompactionModels.includes(ctx.model.id));
+  const physWindow = (ctx: ExtensionContext, u: { contextWindow?: number } | null | undefined) =>
+    (u?.contextWindow && u.contextWindow > 0 ? u.contextWindow : ctx.model?.contextWindow) ?? 0;
+
+  const commitScheduled = (ctx: ExtensionContext, event: { outcome?: string; entries: readonly SessionBoundaryDraft[] }, onlyFallback: boolean) => {
+    if (!st.scheduled || (onlyFallback && st.scheduled.reason !== "fallback")) return undefined;
+    const p = st.scheduled;
+    const wasTidy = st.idleActive;
+    st.scheduled = null;
+    st.maintAttempt = 0;
+    st.idleActive = false;
+    const branch = ctx.sessionManager.getBranch();
+    if (isExternal(ctx) || event.entries.some((e) => e.type === "compaction") || windowOfBranch(branch) !== p.window) {
+      setBusy();
+      return undefined;
+    }
+    const aborted = Boolean(ctx.signal?.aborted) || event.outcome === "aborted";
+    if (onlyFallback ? (aborted || event.outcome !== "completed") : (aborted && p.reason !== "user")) {
+      setBusy();
+      return undefined;
+    }
+    st.pendingCommit = true;
+    setBusy();
+    const boundary = buildBoundary(pi, cfg, p.window, p.reason, true, p.sections, p.items, resolveCutId(ctx, p.leafId, cfg.excludeCustomTypes), wasTidy);
+    return { entries: mergeBoundary(event.entries, boundary, cfg.excludeCustomTypes), continue: true };
+  };
+  return { setBusy, cancelIdle, resetWindow, resetSession, isExternal, physWindow, commitScheduled };
+}
+
+function registerTools(pi: ExtensionAPI, cfg: CurateConfig, st: CurateState, h: ReturnType<typeof makeHelpers>): void {
+  const refuse = (msg: string) => ({ content: [{ type: "text" as const, text: msg }], details: { status: "refused", reason: msg } });
+
+  pi.registerTool({
+    name: "new_context", label: "New Context", parameters: NEW_CTX_PARAMS,
+    description: "Single-step zero-tail rollover into a fresh window (submit directly in one call; no preview/outline). Human user messages auto-keep and snowball across windows (carry=user) unless replaced via replaceUserItems or removed via dropUserItems; assistant replies, tool calls/results, machine callbacks, and non-carry=user inherited items drop by default unless passed in sections/keep/rewrites.",
+    async execute(_id, params, _sig, _upd, ctx) {
+      if (h.isExternal(ctx)) return refuse(`new_context refused: model "${ctx.model?.id}" is managed by externalCompactionModels.`);
+      const branch = ctx.sessionManager.getBranch();
+      const win = windowOfBranch(branch);
+      if (st.scheduled && st.scheduled.window === win) return refuse(`new_context refused: a rollover for window #${win + 1} is already scheduled; finish this turn to commit it.`);
+      const hasPayload = Boolean(params.keepSections?.length || (params.sections && Object.keys(params.sections).length) || params.keep?.length || params.rewrites?.length || params.replaceUserItems?.length || params.dropUserItems?.length);
+      if (!hasPayload) return refuse(`new_context refused: empty call (v3 is single-step — pass sections/rewrites directly; nothing was scheduled).\n${buildPreflightBlock(branch, cfg)}`);
+      const u = ctx.getContextUsage();
+      const reason: RolloverReason = st.maintAttempt > 0 ? "fallback" : params.userRequested ? "user" : st.idleActive ? "host" : "model";
+      if (reason === "model" && u?.tokens != null && u.tokens < cfg.minReclaimTokens) {
+        return refuse(`new_context refused: current context is ~${u.tokens} tokens (minimum ${cfg.minReclaimTokens}); pass userRequested: true only if the user explicitly asked.`);
+      }
+      const built = buildHandoff({
+        window: win, reason, context: contextSlice(branch), branch, excludeTypes: cfg.excludeCustomTypes,
+        excludeEntryId: lastAssistantId(branch), maxHandoffTokens: cfg.maxHandoffTokens, maxKeepItemTokens: cfg.maxKeepItemTokens,
+        codemodeVarsLine: queryVars(pi), keepSections: params.keepSections, sections: params.sections,
+        keep: params.keep, rewrites: params.rewrites, replaceUserItems: params.replaceUserItems, dropUserItems: params.dropUserItems,
+      });
+      if (!built.ok) return refuse(`new_context refused (nothing was scheduled; resubmit full call):\n- ${built.errors.join("\n- ")}`);
+      st.scheduled = { window: win, reason, leafId: ctx.sessionManager.getLeafId(), sections: built.sections, items: built.items };
+      h.setBusy();
+      const userCarryCount = built.items.filter((it) => it.userCarry).length;
+      return {
+        content: [{ type: "text", text: `Rollover scheduled for window #${win + 1} (${built.sections.length} sections, ${built.items.length} evidence items [userCarry=${userCarryCount}], ~${estimateTokens(built.summary)} tokens). End this turn briefly without writing a full user reply — the rollover commits on turn end and wakes you in window #${win + 1} (where this turn's closing reply is dropped, so reply or resume there instead).` }],
+        details: { status: "scheduled", window: win + 1 },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "history", label: "History", parameters: HISTORY_PARAMS,
+    description: "Search, list, or read earlier entries on this branch across windows (newest-first by default); id reads re-attach original images on page 1.",
+    async execute(_id, params, _sig, _upd, ctx) {
+      const res = queryHistory(ctx.sessionManager.getBranch(), params, cfg.excludeCustomTypes, cfg.historyReadMaxChars);
+      return { content: [{ type: "text", text: res.text }, ...res.images], details: { imageCount: res.images.length } };
+    },
+  });
+
+  pi.registerCommand("context", {
+    description: "Show pi-curate v3 window status",
+    handler: async (_args, ctx) => {
+      const u = ctx.getContextUsage();
+      const t = resolveThresholds(h.physWindow(ctx, u), readCompactionSettings().reserveTokens, cfg);
+      ctx.ui.notify(`pi-curate v3 · window #${windowOfBranch(ctx.sessionManager.getBranch())} · usage=${u?.tokens ?? "?"} · reminder@${t.reminder} · fallback@${t.fallback}`, "info");
+    },
+  });
+}
+
+function handleTurnEnd(
+  pi: ExtensionAPI, cfg: CurateConfig, st: CurateState, h: ReturnType<typeof makeHelpers>,
+  event: { outcome?: string; entries: readonly SessionBoundaryDraft[] }, ctx: ExtensionContext,
+) {
+  const committed = h.commitScheduled(ctx, event, true);
+  if (committed) return committed;
+  if (h.isExternal(ctx) || ctx.signal?.aborted || event.outcome === "aborted" || event.entries.some((e) => e.type === "compaction")) {
+    h.resetWindow();
+    return undefined;
+  }
+  const branch = ctx.sessionManager.getBranch();
+  const win = windowOfBranch(branch);
+  if (st.scheduled && st.scheduled.window === win) return undefined;
+  const u = ctx.getContextUsage();
+  const { reserveTokens, keepRecentTokens } = readCompactionSettings();
+  const t = resolveThresholds(h.physWindow(ctx, u), reserveTokens, cfg);
+  if (u?.tokens == null || t.fallback <= 0) return undefined;
+
+  if (u.tokens >= t.fallback && st.maintExhaustedWin !== win) {
+    if (st.maintAttempt < 2) {
+      st.maintAttempt++;
+      h.setBusy();
+      return {
+        entries: [...event.entries, { type: "custom_message" as const, customType: CT.maint, content: `[pi-curate maintenance #${st.maintAttempt}/2] Forced rollover limit reached. Call new_context(...) as your ONLY action now.\n${buildPreflightBlock(branch, cfg)}`, display: true, details: { piKind: "protocol", window: win, attempt: st.maintAttempt } }],
+        continue: true,
+      };
+    }
+    const wasTidy = st.idleActive;
+    st.maintExhaustedWin = win;
+    st.maintAttempt = 0;
+    st.idleActive = false;
+    const context = contextSlice(branch);
+    const start = context[0]?.type === "compaction" ? 1 : 0;
+    const last = context[0]?.type === "compaction" && isCurateDetails(context[0].details) ? context[0].details : null;
+    const cut = start < context.length ? findCutPoint(context, start, context.length, keepRecentTokens) : null;
+    const cutIdx = cut ? cut.firstKeptEntryIndex : -1;
+    if (cutIdx <= start || cutIdx >= context.length) {
+      h.setBusy();
+      return undefined;
+    }
+    const fallbackItems: CuratedItem[] = (last?.items ?? []).filter((it) => it.userCarry);
+    const seen = new Set(fallbackItems.map((it) => it.id));
+    const fbCap = cfg.maxKeepItemTokens > 0 ? cfg.maxKeepItemTokens : 6_000;
+    for (let i = start; i < cutIdx; i++) {
+      const e = context[i]!;
+      if (isHumanUserEntry(e) && !seen.has(e.id)) {
+        seen.add(e.id);
+        fallbackItems.push(makeVerbatimItem(e, win, fbCap, "\n… (truncated under mechanical fallback; use history({ id }) for full text)"));
+      }
+    }
+    st.scheduled = null;
+    st.pendingCommit = true;
+    h.setBusy();
+    const boundary = buildBoundary(pi, cfg, win, "fallback", false, last?.sections ?? [], fallbackItems, context[cutIdx]!.id, wasTidy);
+    return { entries: mergeBoundary(event.entries, boundary, cfg.excludeCustomTypes), continue: true };
+  }
+
+  if (t.reminder > 0 && u.tokens >= t.reminder && st.remindedWin !== win && !st.idleActive) {
+    st.remindedWin = win;
+    return {
+      entries: [...event.entries, { type: "custom_message" as const, customType: CT.reminder, content: `[pi-curate] Soft rollover reminder (not forced): finish the current topic, then call new_context(...) in one step.\n${buildPreflightBlock(branch, cfg)}`, display: true, details: { piKind: "protocol", window: win } }],
+    };
+  }
+  return undefined;
+}
+
+function registerLifecycle(pi: ExtensionAPI, cfg: CurateConfig, st: CurateState, h: ReturnType<typeof makeHelpers>, scheduleIdle: ScheduleIdle): void {
+  pi.on("before_agent_start", (event) => {
+    h.cancelIdle();
+    const opts = (event as { systemPromptOptions?: { forceSystemPrompt?: string; sections?: Record<string, string> } }).systemPromptOptions;
+    if (!opts) return { systemPrompt: `${event.systemPrompt}\n\n${GUIDANCE_TAGGED}` };
+    if (opts.forceSystemPrompt !== undefined) return opts.forceSystemPrompt.includes(GUIDANCE_TAGGED) ? undefined : { systemPrompt: `${opts.forceSystemPrompt}\n\n${GUIDANCE_TAGGED}` };
+    opts.sections = { ...opts.sections, pi_curate: GUIDANCE_BODY };
+    return undefined;
+  });
+  pi.on("input", () => {
+    h.cancelIdle();
+    st.idleEligible = true;
+    st.idleActive = false;
+    if (st.scheduled?.reason === "host") st.scheduled = null;
+    h.setBusy();
+  });
+  pi.on("agent_start", h.cancelIdle);
+  pi.on("turn_end", async (event, ctx) => handleTurnEnd(pi, cfg, st, h, event, ctx));
+  pi.on("agent_before_settle", async (event, ctx) => h.commitScheduled(ctx, event, false));
+  pi.on("agent_end", (_event, ctx) => {
+    h.cancelIdle();
+    if (!cfg.idleTidyEnabled || !st.idleEligible || st.idleActive || st.maintAttempt > 0 || st.scheduled || st.pendingCommit || h.isExternal(ctx)) return;
+    st.cancelIdleTimer = scheduleIdle(() => {
+      st.cancelIdleTimer = null;
+      if (st.scheduled || st.pendingCommit || st.idleActive || st.maintAttempt > 0 || h.isExternal(ctx) || !ctx.isIdle()) return;
+      const u = ctx.getContextUsage();
+      if (!u?.tokens || u.tokens < cfg.idleTidyMinContextTokens || u.tokens - 2_000 < cfg.idleTidyMinReclaimTokens) return;
+      st.idleEligible = false;
+      st.idleActive = true;
+      const reqId = ++st.idleReqId;
+      const branch = ctx.sessionManager.getBranch();
+      h.setBusy();
+      pi.sendMessage({ customType: CT.idle, content: `[pi-curate] Idle context tidy: no user is waiting. Call new_context(...) in one step, or reply briefly to decline. Do not resume prior work.\n${buildPreflightBlock(branch, cfg)}`, display: true, details: { piKind: "protocol", window: windowOfBranch(branch), reqId } }, { triggerTurn: true });
+    }, cfg.idleTidyAfterMinutes * 60_000);
+  });
+  pi.on("agent_settled", h.resetWindow);
+  pi.on("session_compact", () => {
+    st.pendingCommit = false;
+    h.resetWindow();
+  });
+  pi.on("session_tree", h.resetSession);
+  pi.on("session_start", h.resetSession);
+  pi.on("session_shutdown", h.resetSession);
+  pi.on("context", (event, ctx) => {
+    const win = windowOfBranch(ctx.sessionManager.getBranch());
+    for (const m of event.messages) {
+      if ((m as { role?: string }).role !== "custom") continue;
+      const cm = m as { customType?: string; content?: unknown; details?: { window?: number; attempt?: number; reqId?: number } };
+      if (cm.customType === CT.maint && !(st.maintAttempt > 0 && cm.details?.window === win && cm.details?.attempt === st.maintAttempt)) cm.content = `[pi-curate] (earlier maintenance request #${cm.details?.attempt ?? "?"} — inactive; no action required)`;
+      else if (cm.customType === CT.idle && !(st.idleActive && cm.details?.window === win && cm.details?.reqId === st.idleReqId)) cm.content = "[pi-curate] (earlier idle context tidy — expired; no action required)";
+      else if (cm.customType === CT.reminder && !(cm.details?.window === win && st.maintAttempt === 0 && !st.scheduled)) cm.content = "[pi-curate] (earlier rollover reminder — expired; no action required)";
+    }
+    return undefined;
+  });
+}
+
 export function createPiCurateExtension(opts?: { config?: Partial<CurateConfig>; scheduleIdle?: ScheduleIdle }) {
   return function piCurateV3(pi: ExtensionAPI): void {
     const cfg: CurateConfig = { ...loadConfig(), ...opts?.config };
     if (!cfg.enabled) return;
-    const scheduleIdle = opts?.scheduleIdle ?? defaultSchedule;
-
-    let scheduled: {
-      window: number;
-      reason: RolloverReason;
-      leafId: string | null;
-      sections: HandoffSection[];
-      items: CuratedItem[];
-    } | null = null;
-    let pendingCommit = false;
-    let maintAttempt = 0;
-    let maintExhaustedWin: number | null = null;
-    let remindedWin: number | null = null;
-    let cancelIdleTimer: (() => void) | null = null;
-    let idleEligible = false;
-    let idleActive = false;
-    let idleReqId = 0;
-    let lastBusy = false;
-
-    const emit = (ev: string) => (pi.events as { emit?: (e: string, d: unknown) => void })?.emit?.(ev, undefined);
-    const setBusy = () => {
-      const busy = Boolean(scheduled || pendingCommit || maintAttempt > 0 || idleActive);
-      if (busy !== lastBusy) {
-        lastBusy = busy;
-        emit(busy ? "pi-curate:busy" : "pi-curate:idle");
-      }
+    const st: CurateState = {
+      scheduled: null, pendingCommit: false, maintAttempt: 0, maintExhaustedWin: null,
+      remindedWin: null, cancelIdleTimer: null, idleEligible: false, idleActive: false, idleReqId: 0, lastBusy: false,
     };
-    const cancelIdle = () => {
-      cancelIdleTimer?.();
-      cancelIdleTimer = null;
-    };
-    const resetWindow = () => {
-      scheduled = null;
-      pendingCommit = false;
-      maintAttempt = 0;
-      idleActive = false;
-      setBusy();
-    };
-    const resetSession = () => {
-      cancelIdle();
-      remindedWin = null;
-      maintExhaustedWin = null;
-      resetWindow();
-    };
-    const physWindow = (ctx: ExtensionContext, u: { contextWindow?: number } | null | undefined) =>
-      (u?.contextWindow && u.contextWindow > 0 ? u.contextWindow : ctx.model?.contextWindow) ?? 0;
-    const isExternal = (ctx: ExtensionContext) => Boolean(ctx.model?.id && cfg.externalCompactionModels.includes(ctx.model.id));
-
-    const preflightBlock = (branch: readonly SessionEntry[]): string => {
-      const roster = buildUserRoster(contextSlice(branch), cfg.maxKeepItemTokens);
-      const notes = [`User snowball: ${roster.count} item(s) (~${roster.totalTokens}t / ${cfg.maxHandoffTokens}t budget).`];
-      const shownIds = new Set<string>();
-      if (roster.oversized.length > 0) {
-        notes.push(
-          "Oversized user items (> limit; handle with replaceUserItems or dropUserItems):",
-          ...roster.oversized.slice(0, 5).map((o) => {
-            shownIds.add(o.id);
-            return `  - [${o.id}] (~${o.tokens}t) ${o.preview}`;
-          }),
-        );
-      }
-      if (cfg.maxHandoffTokens > 0 && roster.totalTokens * 2 >= cfg.maxHandoffTokens) {
-        const topExtra = roster.largest.filter((x) => !shownIds.has(x.id)).slice(0, 5);
-        if (topExtra.length > 0) {
-          notes.push(
-            "Largest carried user items (snowball >= 50% budget; condense/drop if stale):",
-            ...topExtra.map((o) => `  - [${o.id}] (~${o.tokens}t) ${o.preview}`),
-          );
-        }
-      }
-      return `${CHEAT_SHEET}\n${notes.join("\n")}`;
-    };
-
-    const resolveCutId = (ctx: ExtensionContext, leafId: string | null): string | null => {
-      const ctxEntries = contextSlice(ctx.sessionManager.getBranch());
-      const start = ctxEntries[0]?.type === "compaction" ? 1 : 0;
-      const from = leafId ? ctxEntries.findIndex((e) => e.id === leafId) : start - 1;
-      for (let i = Math.max(start, from + 1); i < ctxEntries.length; i++) {
-        const e = ctxEntries[i]!;
-        if (e.type === "custom_message") {
-          if (!isExcludedCustom(e, cfg.excludeCustomTypes)) return e.id;
-          continue;
-        }
-        if (e.type !== "message") continue;
-        const m = e.message as { role: string; toolName?: string };
-        if (m.role === "user" || m.role === "bashExecution") return e.id;
-        if (m.role === "toolResult" && m.toolName !== "new_context" && m.toolName !== "history" && !isCodemodeCurateResult(e)) {
-          return findToolOwner(ctxEntries, e)?.id ?? e.id;
-        }
-      }
-      return null;
-    };
-
-    const makeBoundary = (win: number, reason: RolloverReason, curated: boolean, sections: HandoffSection[], items: CuratedItem[], firstKeptEntryId: string | null, isTidy: boolean): SessionBoundaryDraft[] => {
-      const nextWin = win + 1;
-      const fitted = fitItemsAndRender({ window: nextWin, previousWindow: win, reason, curated, sections, items, codemodeVarsLine: queryVars(pi) }, cfg.maxHandoffTokens);
-      const details: CurateDetails = { kind: CURATE_KIND, version: 1, window: nextWin, reason, curated, sections, items: fitted.items };
-      return [
-        { type: "compaction", summary: fitted.summary, firstKeptEntryId, details },
-        {
-          type: "custom_message",
-          customType: isTidy ? CT.tidyCont : CT.cont,
-          content: isTidy
-            ? "Idle context tidy complete. Stop here and wait for the user."
-            : "Context rollover complete. Resume only unfinished user-requested work from this handoff; if the user's request is already complete or only rollover was requested, stop and wait for the user.",
-          display: true,
-          details: { piKind: "rollover", window: nextWin },
-        },
-      ];
-    };
-
-    const mergeBoundary = (eventEntries: readonly SessionBoundaryDraft[], boundary: readonly SessionBoundaryDraft[]): SessionBoundaryDraft[] => {
-      const pre: SessionBoundaryDraft[] = [];
-      const postBiz: SessionBoundaryDraft[] = [];
-      for (const e of eventEntries) {
-        if (e.type === "custom_message" && !isExcludedCustom(e as unknown as SessionEntry, cfg.excludeCustomTypes)) postBiz.push(e);
-        else pre.push(e);
-      }
-      return [...pre, ...boundary, ...postBiz];
-    };
-
-    const commitScheduled = (ctx: ExtensionContext, event: { outcome?: string; entries: readonly SessionBoundaryDraft[] }, onlyFallback: boolean) => {
-      if (!scheduled || (onlyFallback && scheduled.reason !== "fallback")) return undefined;
-      const p = scheduled;
-      const wasTidy = idleActive;
-      scheduled = null;
-      maintAttempt = 0;
-      idleActive = false;
-      const branch = ctx.sessionManager.getBranch();
-      if (isExternal(ctx) || event.entries.some((e) => e.type === "compaction") || windowOfBranch(branch) !== p.window) { setBusy(); return undefined; }
-      const aborted = Boolean(ctx.signal?.aborted) || event.outcome === "aborted";
-      if (onlyFallback ? (aborted || event.outcome !== "completed") : (aborted && p.reason !== "user")) { setBusy(); return undefined; }
-      pendingCommit = true;
-      setBusy();
-      return { entries: mergeBoundary(event.entries, makeBoundary(p.window, p.reason, true, p.sections, p.items, resolveCutId(ctx, p.leafId), wasTidy)), continue: true };
-    };
-
-    pi.registerTool({
-      name: "new_context",
-      label: "New Context",
-      description:
-        "Single-step zero-tail rollover into a fresh window (submit directly in one call; no preview/outline). Human user messages auto-keep and snowball across windows (carry=user) unless replaced via replaceUserItems or removed via dropUserItems; assistant replies, tool calls/results, machine callbacks, and non-carry=user inherited items drop by default unless passed in sections/keep/rewrites.",
-      parameters: NEW_CTX_PARAMS,
-      async execute(_id, params, _signal, _onUpdate, ctx) {
-        if (isExternal(ctx)) {
-          const msg = `new_context refused: model "${ctx.model?.id}" is managed by externalCompactionModels.`;
-          return { content: [{ type: "text", text: msg }], details: { status: "refused", reason: msg } };
-        }
-        const branch = ctx.sessionManager.getBranch();
-        const win = windowOfBranch(branch);
-        if (scheduled && scheduled.window === win) {
-          const msg = `new_context refused: a rollover for window #${win + 1} is already scheduled; finish this turn to commit it.`;
-          return { content: [{ type: "text", text: msg }], details: { status: "refused", reason: msg } };
-        }
-        const hasExplicitPayload =
-          Boolean(params.keepSections?.length) ||
-          Boolean(params.sections && Object.keys(params.sections).length > 0) ||
-          Boolean(params.keep?.length) ||
-          Boolean(params.rewrites?.length) ||
-          Boolean(params.replaceUserItems?.length) ||
-          Boolean(params.dropUserItems?.length);
-        if (!hasExplicitPayload) {
-          const msg = `new_context refused: empty call (v3 is single-step — pass sections/rewrites directly; nothing was scheduled).\n${preflightBlock(branch)}`;
-          return { content: [{ type: "text", text: msg }], details: { status: "refused", reason: msg } };
-        }
-        const u = ctx.getContextUsage();
-        const reason: RolloverReason = maintAttempt > 0 ? "fallback" : params.userRequested ? "user" : idleActive ? "host" : "model";
-        if (reason === "model" && u?.tokens != null && u.tokens < cfg.minReclaimTokens) {
-          const msg = `new_context refused: current context is ~${u.tokens} tokens (minimum ${cfg.minReclaimTokens}); pass userRequested: true only if the user explicitly asked.`;
-          return { content: [{ type: "text", text: msg }], details: { status: "refused", reason: msg } };
-        }
-        const built = buildHandoff({
-          window: win,
-          reason,
-          context: contextSlice(branch),
-          branch,
-          excludeTypes: cfg.excludeCustomTypes,
-          excludeEntryId: lastAssistantId(branch),
-          maxHandoffTokens: cfg.maxHandoffTokens,
-          maxKeepItemTokens: cfg.maxKeepItemTokens,
-          codemodeVarsLine: queryVars(pi),
-          keepSections: params.keepSections,
-          sections: params.sections,
-          keep: params.keep,
-          rewrites: params.rewrites,
-          replaceUserItems: params.replaceUserItems,
-          dropUserItems: params.dropUserItems,
-        });
-        if (!built.ok) {
-          const msg = `new_context refused (nothing was scheduled; resubmit full call):\n- ${built.errors.join("\n- ")}`;
-          return { content: [{ type: "text", text: msg }], details: { status: "refused", reason: msg } };
-        }
-        scheduled = { window: win, reason, leafId: ctx.sessionManager.getLeafId(), sections: built.sections, items: built.items };
-        setBusy();
-        const userCarryCount = built.items.filter((it) => it.userCarry).length;
-        return {
-          content: [{ type: "text", text: `Rollover scheduled for window #${win + 1} (${built.sections.length} sections, ${built.items.length} evidence items [userCarry=${userCarryCount}], ~${estimateTokens(built.summary)} tokens). End this turn briefly without writing a full user reply — the rollover commits on turn end and wakes you in window #${win + 1} (where this turn's closing reply is dropped, so reply or resume there instead).` }],
-          details: { status: "scheduled", window: win + 1 },
-        };
-      },
-    });
-
-    pi.registerTool({
-      name: "history",
-      label: "History",
-      description: "Search, list, or read earlier entries on this branch across windows (newest-first by default); id reads re-attach original images on page 1.",
-      parameters: HISTORY_PARAMS,
-      async execute(_id, params, _signal, _onUpdate, ctx) {
-        const res = queryHistory(ctx.sessionManager.getBranch(), params, cfg.excludeCustomTypes, cfg.historyReadMaxChars);
-        return { content: [{ type: "text", text: res.text }, ...res.images], details: { imageCount: res.images.length } };
-      },
-    });
-
-    pi.registerCommand("context", {
-      description: "Show pi-curate v3 window status",
-      handler: async (_args, ctx) => {
-        const u = ctx.getContextUsage();
-        const t = resolveThresholds(physWindow(ctx, u), readCompactionSettings().reserveTokens, cfg);
-        ctx.ui.notify(`pi-curate v3 · window #${windowOfBranch(ctx.sessionManager.getBranch())} · usage=${u?.tokens ?? "?"} · reminder@${t.reminder} · fallback@${t.fallback}`, "info");
-      },
-    });
-
-    pi.on("before_agent_start", (event) => {
-      cancelIdle();
-      const opts = (event as { systemPromptOptions?: { forceSystemPrompt?: string; sections?: Record<string, string> } }).systemPromptOptions;
-      if (opts) {
-        if (opts.forceSystemPrompt !== undefined) {
-          return opts.forceSystemPrompt.includes(GUIDANCE_TAGGED) ? undefined : { systemPrompt: `${opts.forceSystemPrompt}\n\n${GUIDANCE_TAGGED}` };
-        }
-        opts.sections = { ...opts.sections, pi_curate: GUIDANCE_BODY };
-        return undefined;
-      }
-      return { systemPrompt: `${event.systemPrompt}\n\n${GUIDANCE_TAGGED}` };
-    });
-
-    pi.on("input", () => {
-      cancelIdle();
-      idleEligible = true;
-      idleActive = false;
-      if (scheduled?.reason === "host") scheduled = null;
-      setBusy();
-    });
-    pi.on("agent_start", cancelIdle);
-
-    pi.on("turn_end", async (event, ctx) => {
-      const committed = commitScheduled(ctx, event, true);
-      if (committed) return committed;
-      if (isExternal(ctx) || ctx.signal?.aborted || event.outcome === "aborted" || event.entries.some((e) => e.type === "compaction")) {
-        resetWindow();
-        return undefined;
-      }
-
-      const branch = ctx.sessionManager.getBranch();
-      const win = windowOfBranch(branch);
-      if (scheduled && scheduled.window === win) return undefined;
-
-      const u = ctx.getContextUsage();
-      const { reserveTokens, keepRecentTokens } = readCompactionSettings();
-      const pw = physWindow(ctx, u);
-      const t = resolveThresholds(pw, reserveTokens, cfg);
-      if (u?.tokens == null || t.fallback <= 0) return undefined;
-
-      if (u.tokens >= t.fallback && maintExhaustedWin !== win) {
-        if (maintAttempt < 2) {
-          maintAttempt++;
-          setBusy();
-          return {
-            entries: [
-              ...event.entries,
-              {
-                type: "custom_message",
-                customType: CT.maint,
-                content: `[pi-curate maintenance #${maintAttempt}/2] Forced rollover limit reached. Call new_context(...) as your ONLY action now.\n${preflightBlock(branch)}`,
-                display: true,
-                details: { piKind: "protocol", window: win, attempt: maintAttempt },
-              },
-            ],
-            continue: true,
-          };
-        }
-        const wasTidy = idleActive;
-        maintExhaustedWin = win;
-        maintAttempt = 0;
-        idleActive = false;
-        const context = contextSlice(branch);
-        const start = context[0]?.type === "compaction" ? 1 : 0;
-        const last = context[0]?.type === "compaction" && isCurateDetails(context[0].details) ? context[0].details : null;
-        const fallbackItems: CuratedItem[] = (last?.items ?? []).filter((it) => it.userCarry);
-        const cut = start < context.length ? findCutPoint(context, start, context.length, keepRecentTokens) : null;
-        const cutIdx = cut ? cut.firstKeptEntryIndex : -1;
-        if (cutIdx <= start || cutIdx >= context.length) { setBusy(); return undefined; }
-        const fallbackSeen = new Set(fallbackItems.map((it) => it.id));
-        const fbCap = cfg.maxKeepItemTokens > 0 ? cfg.maxKeepItemTokens : 6_000;
-        for (let i = start; i < cutIdx; i++) {
-          const e = context[i]!;
-          if (!isHumanUserEntry(e) || fallbackSeen.has(e.id)) continue;
-          fallbackSeen.add(e.id);
-          const folded = trimBlankEdgeLines(foldSkillBlocks(entryText(e)));
-          const imgs = entryImages(e).length;
-          fallbackItems.push({
-            id: e.id,
-            kind: "verbatim",
-            label: "[user]",
-            body: truncateTokens(folded, fbCap, "\n… (truncated under mechanical fallback; use history({ id }) for full text)"),
-            sources: [e.id],
-            window: win,
-            ...(imgs > 0 ? { imageCount: imgs } : {}),
-            userCarry: true,
-          });
-        }
-        const cutId = context[cutIdx]!.id;
-        scheduled = null;
-        pendingCommit = true;
-        setBusy();
-        return { entries: mergeBoundary(event.entries, makeBoundary(win, "fallback", false, last?.sections ?? [], fallbackItems, cutId, wasTidy)), continue: true };
-      }
-
-      if (t.reminder > 0 && u.tokens >= t.reminder && remindedWin !== win && !idleActive) {
-        remindedWin = win;
-        return {
-          entries: [
-            ...event.entries,
-            {
-              type: "custom_message",
-              customType: CT.reminder,
-              content: `[pi-curate] Soft rollover reminder (not forced): finish the current topic, then call new_context(...) in one step.\n${preflightBlock(branch)}`,
-              display: true,
-              details: { piKind: "protocol", window: win },
-            },
-          ],
-        };
-      }
-      return undefined;
-    });
-
-    pi.on("agent_before_settle", async (event, ctx) => commitScheduled(ctx, event, false));
-
-    pi.on("agent_end", (_event, ctx) => {
-      cancelIdle();
-      if (!cfg.idleTidyEnabled || !idleEligible || idleActive || maintAttempt > 0 || scheduled || pendingCommit || isExternal(ctx)) return;
-      cancelIdleTimer = scheduleIdle(() => {
-        cancelIdleTimer = null;
-        if (scheduled || pendingCommit || idleActive || maintAttempt > 0 || isExternal(ctx) || !ctx.isIdle()) return;
-        const u = ctx.getContextUsage();
-        if (!u?.tokens || u.tokens < cfg.idleTidyMinContextTokens || u.tokens - 2_000 < cfg.idleTidyMinReclaimTokens) return;
-        idleEligible = false;
-        idleActive = true;
-        const reqId = ++idleReqId;
-        const branch = ctx.sessionManager.getBranch();
-        setBusy();
-        pi.sendMessage(
-          {
-            customType: CT.idle,
-            content: `[pi-curate] Idle context tidy: no user is waiting. Call new_context(...) in one step, or reply briefly to decline. Do not resume prior work.\n${preflightBlock(branch)}`,
-            display: true,
-            details: { piKind: "protocol", window: windowOfBranch(branch), reqId },
-          },
-          { triggerTurn: true },
-        );
-      }, cfg.idleTidyAfterMinutes * 60_000);
-    });
-
-    pi.on("agent_settled", () => resetWindow());
-    pi.on("session_compact", () => {
-      pendingCommit = false;
-      resetWindow();
-    });
-    pi.on("session_tree", resetSession);
-    pi.on("session_start", resetSession);
-    pi.on("session_shutdown", resetSession);
-    pi.on("context", (event, ctx) => {
-      const win = windowOfBranch(ctx.sessionManager.getBranch());
-      for (const m of event.messages) {
-        if ((m as { role?: string }).role !== "custom") continue;
-        const cm = m as { customType?: string; content?: unknown; details?: { window?: number; attempt?: number; reqId?: number } };
-        if (cm.customType === CT.maint) {
-          if (maintAttempt > 0 && cm.details?.window === win && cm.details?.attempt === maintAttempt) continue;
-          cm.content = `[pi-curate] (earlier maintenance request #${cm.details?.attempt ?? "?"} — inactive; no action required)`;
-        } else if (cm.customType === CT.idle) {
-          if (idleActive && cm.details?.window === win && cm.details?.reqId === idleReqId) continue;
-          cm.content = "[pi-curate] (earlier idle context tidy — expired; no action required)";
-        } else if (cm.customType === CT.reminder) {
-          if (cm.details?.window === win && maintAttempt === 0 && !scheduled) continue;
-          cm.content = "[pi-curate] (earlier rollover reminder — expired; no action required)";
-        }
-      }
-      return undefined;
-    });
+    const h = makeHelpers(pi, cfg, st);
+    registerTools(pi, cfg, st, h);
+    registerLifecycle(pi, cfg, st, h, opts?.scheduleIdle ?? defaultSchedule);
   };
 }
 
