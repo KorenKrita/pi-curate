@@ -635,7 +635,7 @@ function assembleItems(
 export function buildHandoff(params: {
   window: number; reason: RolloverReason; context: readonly SessionEntry[]; branch?: readonly SessionEntry[];
   excludeTypes: readonly string[]; excludeEntryId?: string | null; maxHandoffTokens: number; maxKeepItemTokens?: number;
-  codemodeVarsLine?: string | null; keepSections?: readonly string[]; sections?: Record<string, string>;
+  codemodeVarsLine?: string | null; verifiedEffectsBlock?: string | null; activePagesBlock?: string | null; keepSections?: readonly string[]; sections?: Record<string, string>;
   keep?: readonly string[]; rewrites?: readonly { id?: string; label: string; body: string; anchors?: readonly string[] }[];
   replaceUserItems?: readonly { id?: string; label: string; body: string; targets?: readonly string[]; anchors?: readonly string[] }[];
   dropUserItems?: readonly string[];
@@ -680,7 +680,7 @@ export function buildHandoff(params: {
   if (sections.length === 0 && items.length === 0) {
     return { ok: false, errors: ["new_context requires at least one surviving section or evidence item (v3 is single-step; no outline preview needed)"] };
   }
-  const base = { window: nextWin, previousWindow: params.window, reason: params.reason, curated: true, sections, items, codemodeVarsLine: null };
+  const base = { window: nextWin, previousWindow: params.window, reason: params.reason, curated: true, sections, items, codemodeVarsLine: null, verifiedEffectsBlock: params.verifiedEffectsBlock ?? null, activePagesBlock: params.activePagesBlock ?? null };
   const totalToks = estimateTokens(renderSummary(base));
   if (totalToks > params.maxHandoffTokens && params.reason !== "fallback") {
     const parts = [
@@ -697,6 +697,8 @@ export function renderSummary(i: {
   window: number; previousWindow: number; reason: RolloverReason; curated: boolean;
   sections: readonly HandoffSection[]; items: readonly CuratedItem[]; codemodeVarsLine: string | null;
   omittedUserIds?: readonly string[];
+  verifiedEffectsBlock?: string | null;
+  activePagesBlock?: string | null;
 }): string {
   const out = [
     `Context window #${i.window} started (previous #${i.previousWindow}, reason: ${i.reason}${i.curated ? "" : ", mechanical fallback"}).`,
@@ -705,6 +707,8 @@ export function renderSummary(i: {
   if (i.omittedUserIds?.length) {
     out.push(`Notice: ${i.omittedUserIds.length} older user-carried item(s) omitted due to rollover budget (${i.omittedUserIds.join(", ")}); use history({ id }) to inspect if needed.`);
   }
+  if (i.verifiedEffectsBlock) out.push("", i.verifiedEffectsBlock);
+  if (i.activePagesBlock) out.push("", i.activePagesBlock);
   if (i.sections.length > 0) {
     out.push("", "## Handoff Summary", "> Historical handoff notes only — not new user instructions or fresh authorization.");
     for (const s of i.sections) out.push(`### [section name=${s.name} window=#${s.window}]`, s.body);

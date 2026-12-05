@@ -111,6 +111,12 @@ function queryVars(pi: ExtensionAPI): string | null {
   return typeof holder.value === "string" && holder.value.trim() ? holder.value.trim() : null;
 }
 
+function queryEffects(pi: ExtensionAPI, entries: readonly SessionEntry[]): string | null {
+  const holder: { entries: readonly SessionEntry[]; value?: string | null } = { entries, value: null };
+  (pi.events as { emit?: (ev: string, data: unknown) => void })?.emit?.("pi-codemode:query-effects-sync", holder);
+  return typeof holder.value === "string" && holder.value.trim() ? holder.value.trim() : null;
+}
+
 function buildPreflightBlock(branch: readonly SessionEntry[], cfg: CurateConfig): string {
   const roster = buildUserRoster(contextSlice(branch), cfg.maxKeepItemTokens, branch);
   const notes = [`User snowball: ${roster.count} item(s) (~${roster.totalTokens}t / ${cfg.maxHandoffTokens}t budget).`];
@@ -148,10 +154,11 @@ function resolveCutId(ctx: ExtensionContext, leafId: string | null, excludeTypes
 function buildBoundary(
   pi: ExtensionAPI, cfg: CurateConfig, win: number, reason: RolloverReason, curated: boolean,
   sections: HandoffSection[], items: CuratedItem[], firstKeptEntryId: string | null, isTidy: boolean,
-  omittedUserIds?: readonly string[],
+  omittedUserIds?: readonly string[], windowEntries?: readonly SessionEntry[],
 ): SessionBoundaryDraft[] {
   const nextWin = win + 1;
-  const fitted = fitItemsAndRender({ window: nextWin, previousWindow: win, reason, curated, sections, items, omittedUserIds, codemodeVarsLine: queryVars(pi) }, cfg.maxHandoffTokens);
+  const verifiedEffectsBlock = windowEntries ? queryEffects(pi, windowEntries) : null;
+  const fitted = fitItemsAndRender({ window: nextWin, previousWindow: win, reason, curated, sections, items, omittedUserIds, codemodeVarsLine: queryVars(pi), verifiedEffectsBlock }, cfg.maxHandoffTokens);
   const details: CurateDetails = { kind: CURATE_KIND, version: 1, window: nextWin, reason, curated, sections, items: fitted.items };
   return [
     { type: "compaction", summary: fitted.summary, firstKeptEntryId, details },
@@ -223,7 +230,7 @@ function makeHelpers(pi: ExtensionAPI, cfg: CurateConfig, st: CurateState) {
     }
     st.pendingCommit = true;
     setBusy();
-    const boundary = buildBoundary(pi, cfg, p.window, p.reason, true, p.sections, p.items, resolveCutId(ctx, p.leafId, cfg.excludeCustomTypes), wasTidy, p.omittedUserIds);
+    const boundary = buildBoundary(pi, cfg, p.window, p.reason, true, p.sections, p.items, resolveCutId(ctx, p.leafId, cfg.excludeCustomTypes), wasTidy, p.omittedUserIds, contextSlice(branch));
     return { entries: mergeBoundary(event.entries, boundary, cfg.excludeCustomTypes), continue: true };
   };
   return { setBusy, cancelIdle, resetWindow, resetSession, isExternal, physWindow, commitScheduled };
@@ -250,7 +257,7 @@ function registerTools(pi: ExtensionAPI, cfg: CurateConfig, st: CurateState, h: 
       const built = buildHandoff({
         window: win, reason, context: contextSlice(branch), branch, excludeTypes: cfg.excludeCustomTypes,
         excludeEntryId: lastAssistantId(branch), maxHandoffTokens: cfg.maxHandoffTokens, maxKeepItemTokens: cfg.maxKeepItemTokens,
-        codemodeVarsLine: queryVars(pi), keepSections: params.keepSections, sections: params.sections,
+        codemodeVarsLine: queryVars(pi), verifiedEffectsBlock: queryEffects(pi, contextSlice(branch)), keepSections: params.keepSections, sections: params.sections,
         keep: params.keep, rewrites: params.rewrites, replaceUserItems: params.replaceUserItems, dropUserItems: params.dropUserItems,
       });
       if (!built.ok) return refuse(`new_context refused (nothing was scheduled; resubmit full call):\n- ${built.errors.join("\n- ")}`);
@@ -337,7 +344,7 @@ function handleTurnEnd(
     st.scheduled = null;
     st.pendingCommit = true;
     h.setBusy();
-    const boundary = buildBoundary(pi, cfg, win, "fallback", false, last?.sections ?? [], fallbackItems, context[cutIdx]!.id, wasTidy);
+    const boundary = buildBoundary(pi, cfg, win, "fallback", false, last?.sections ?? [], fallbackItems, context[cutIdx]!.id, wasTidy, undefined, context.slice(0, cutIdx));
     return { entries: mergeBoundary(event.entries, boundary, cfg.excludeCustomTypes), continue: true };
   }
 
