@@ -782,5 +782,6 @@ export function queryHistory(
   const winTag = winFilter !== null ? ` [window #${winFilter}]` : "";
   const head = q ? `Search "${params.query}"${winTag}: ${matched.length} hit(s)` : `Branch entries${winTag}: ${matched.length} total`;
   const lines = page.map((r) => `- [${r.e.id}] (w${r.win} ${r.role}) ${params.query ? matchSnippet(r.displayText, params.query, 90) : firstLine(r.displayText, 90)}`);
-  return { text: [`${head} (${order}, showing ${page.length ? offset + 1 : 0}–${offset + page.length})`, ...lines].join("\n"), images: [] };
+  const hint = q && matched.length === 0 ? ["(Note: history() searches the active branch across rollover windows only; for folded/archived branches, use session.search(q, { scope: \"archive\" }) or acm_timeline({ view: \"search\", scope: \"archive\", query }).)"] : [];
+  return { text: [`${head} (${order}, showing ${page.length ? offset + 1 : 0}–${offset + page.length})`, ...lines, ...hint].join("\n"), images: [] };
 }
